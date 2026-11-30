@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index c38d0005c..87a9c88c7 100644
+index c38d0005c..8bf1725b2 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -137,6 +137,16 @@ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
@@ -550,7 +550,7 @@ index c38d0005c..87a9c88c7 100644
 +    opt_topk_fold     = str_topk_fold     ? atoi(str_topk_fold)           : opt_topk_fold;
 +    opt_mmid_cpu_max_rows = str_mmid_cpu  ? atoi(str_mmid_cpu)            : opt_mmid_cpu_max_rows;
 +    opt_conv_fold     = str_conv_fold     ? atoi(str_conv_fold)           : opt_conv_fold;
-+    opt_batch_vmem    = str_batch_vmem    ? strtoul(str_batch_vmem, NULL, 0) * 1024u * 1024u : opt_batch_vmem;
++    opt_batch_vmem    = str_batch_vmem    ? ((size_t) strtoull(str_batch_vmem, NULL, 0)) << 20 : opt_batch_vmem;
 +    opt_mmid_hmx_min_rows = str_mmid_hmx  ? atoi(str_mmid_hmx)               : opt_mmid_hmx_min_rows;
 +    opt_mmid_prep     = str_mmid_prep     ? atoi(str_mmid_prep)            : opt_mmid_prep;
      opt_ar_select     = str_ar_select     ? atoi(str_ar_select)           : opt_ar_select;
@@ -578,10 +578,19 @@ index 4e9e54415..569bf6498 100644
  extern int    opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
-index eb0862669..a70ca6ef3 100644
+index eb0862669..087cc5dd2 100644
 --- a/ggml/src/ggml-hexagon/htp-fusion.cpp
 +++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
-@@ -388,7 +388,10 @@ static bool fuse_ssm_conv_silu(const ggml_hexagon_session * sess, htp_opnode & p
+@@ -382,13 +382,19 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
+ static bool fuse_ssm_conv_silu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+     GGML_UNUSED(sess);
+     if (prev.opcode != HTP_OP_SSM_CONV) return false;
++    // x-elite port: a conv-direct node (three inputs, two outputs) folds its SiLU in the direct pre-pass or not at
++    // all; outputs[0] there is the next-state slot, not y, so the generic chain below must not touch it.
++    if (prev.inputs.size() == 3 || prev.outputs.size() == 2) return false;
+ 
+     auto * kparams = prev.kparams<htp_ssm_conv_kernel_params>();
+     if (kparams->silu) return false;
      if (!htp_match_consumer(prev, cur, /*commutative=*/ false)) return false;
  
      const ggml_tensor * conv_dst = prev.dst();
@@ -746,7 +755,7 @@ index 2fbd419ac..386855fa1 100644
      const size_t   vtcm_budget   = htp_session_vtcm_size(sess) > 0 ? htp_session_vtcm_size(sess) : (8 * 1024 * 1024);
  
 diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
-index d2e3df2cf..04b391e91 100644
+index d2e3df2cf..419696a03 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.cpp
 +++ b/ggml/src/ggml-hexagon/htp-repack.cpp
 @@ -48,6 +48,31 @@ static inline void transpose_tile_to_nibbles(uint8_t tile_quants[32][32], const
@@ -781,16 +790,32 @@ index d2e3df2cf..04b391e91 100644
  #if defined(__ARM_NEON) || defined(__aarch64__)
  static void repack_neon_transpose8x8(const uint8x8_t rows[8], uint8x8_t columns[8]) {
      const uint8x8x2_t t0 = vtrn_u8(rows[0], rows[1]);
-@@ -440,7 +465,7 @@ static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset,
+@@ -439,22 +464,8 @@ static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset,
+     repack_to_tiled_grid_32<block_q4_0, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q4_0,
          [](uint8_t * tile_dst, const block_q4_0 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
              ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
- #if defined(__ARM_NEON) || defined(__aarch64__)
+-#if defined(__ARM_NEON) || defined(__aarch64__)
 -            if (ct * 32 + 32 <= ne1 && kt < ne0 / 32) {
-+            if (false && ct * 32 + 32 <= ne1 && kt < ne0 / 32) {   // B3: NEON path writes the old layout
-                 for (int row0 = 0; row0 < 32; row0 += 8) {
-                     const uint8_t * qs[8];
-                     for (int rr = 0; rr < 8; ++rr) {
-@@ -467,7 +492,7 @@ static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset,
+-                for (int row0 = 0; row0 < 32; row0 += 8) {
+-                    const uint8_t * qs[8];
+-                    for (int rr = 0; rr < 8; ++rr) {
+-                        qs[rr] = src_slice[(ct * 32 + row0 + rr) * row_stride + kt].qs;
+-                    }
+-                    repack_neon_4bit_rows(qs, tile_dst, row0);
+-                }
+-
+-                for (int row = 0; row < 32; ++row) {
+-                    scale_dst[row] = src_slice[(ct * 32 + row) * row_stride + kt].d;
+-                }
+-                return;
+-            }
+-#endif
++            // x-elite port (B3): the q4v2 tile layout is produced by the scalar transpose below; the NEON 8x8 path of
++            // the stock layout (repack_neon_4bit_rows) is not used for q4_0 (model load repacks the 20 GB file once).
+             uint8_t tile_quants[32][32];
+             for (int row = 0; row < 32; row++) {
+                 const int64_t r = ct * 32 + row;
+@@ -467,7 +478,7 @@ static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset,
                      scale_dst[row] = 0;
                  }
              }
@@ -799,7 +824,7 @@ index d2e3df2cf..04b391e91 100644
          });
  }
  
-@@ -475,7 +500,7 @@ static void repack_tiled_q4_0(void * data, const ggml_tensor * t, size_t offset,
+@@ -475,7 +486,7 @@ static void repack_tiled_q4_0(void * data, const ggml_tensor * t, size_t offset,
      unpack_from_tiled_grid_32<block_q4_0, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q4_0,
          [](block_q4_0 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
              uint8_t tile_quants[32][32];
@@ -1534,10 +1559,18 @@ index 590167492..57e3c5154 100644
              __fp16 *restrict vtcm_dst,
              const float *restrict src,
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
-index 721fa2162..952a51093 100644
+index 721fa2162..aad6af68a 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
-@@ -106,6 +106,9 @@ struct htp_context {
+@@ -83,6 +83,7 @@ struct htp_context {
+     dspqueue_t             dsp_queue;
+ 
+     struct htp_mmap        mmap[HTP_MAX_MMAPS];
++    struct htp_mmap        mmap_batch[HTP_MAX_MMAPS];   // x-elite port: copy of mmap[] taken when a batch starts; op code reads this one (the htp-prep thread may change mmap[] meanwhile)
+     dma_queue_t            dma[HTP_MAX_NTHREADS];
+     struct htp_thread_trace trace[HTP_MAX_NTHREADS];
+     work_queue_t           hvx_queue;
+@@ -106,6 +107,9 @@ struct htp_context {
      atomic_bool            vtcm_needs_release;
  
      uint64_t               max_vmem;
@@ -1667,7 +1700,7 @@ index b0ca6ecf6..cd62dddaa 100644
  
          const HVX_Vector scales = hvx_vmem(tile + 512);
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index ad457d1a6..b7fae3146 100644
+index ad457d1a6..19d1009d8 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
 @@ -16,6 +16,8 @@
@@ -1679,7 +1712,7 @@ index ad457d1a6..b7fae3146 100644
  #include <remote.h>
  #include <string.h>
  #include <stdatomic.h>
-@@ -707,6 +709,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+@@ -707,10 +709,14 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
          qurt_thread_attr_set_stack_size(&attr, size_main_stack);
          qurt_thread_attr_set_priority(&attr, main_prio);
          qurt_thread_attr_set_name(&attr, "htp-main");
@@ -1689,7 +1722,12 @@ index ad457d1a6..b7fae3146 100644
  
          int err_thread = qurt_thread_create(&ctx->main_thread, &attr, htp_main_thread, ctx);
          if (err_thread) {
-@@ -733,6 +738,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+             FARF(ERROR, "Unable to create htp main thread: %d", err_thread);
++            if (ctx->prep_stack) { free(ctx->prep_stack); ctx->prep_stack = NULL; ctx->prep_stack_size = 0; }
+             htp_iface_stop(handle);
+             return AEE_ENOMEMORY;
+         }
+@@ -733,6 +739,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
          atomic_store(&ctx->killed, true);
          int status;
          (void) qurt_thread_join(ctx->main_thread, &status);
@@ -1697,7 +1735,7 @@ index ad457d1a6..b7fae3146 100644
          ctx->main_thread = 0;
      }
  
-@@ -1088,14 +1094,14 @@ static int execute_op(struct htp_ops_context * octx) {
+@@ -1088,14 +1095,14 @@ static int execute_op(struct htp_ops_context * octx) {
      return HTP_STATUS_NO_SUPPORT;
  }
  
@@ -1714,7 +1752,7 @@ index ad457d1a6..b7fae3146 100644
              return true;
          }
      }
-@@ -1141,8 +1147,45 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+@@ -1141,8 +1148,45 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
      return false;
  }
  
@@ -1762,7 +1800,7 @@ index ad457d1a6..b7fae3146 100644
      uint32_t b_reuse = 0; // buf reuse count
  
      uint64_t m_vmem  = 0; // mapped vmem
-@@ -1159,7 +1202,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1159,7 +1203,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
          FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
      }
  
@@ -1771,7 +1809,7 @@ index ad457d1a6..b7fae3146 100644
  
      // See how much vmem we have mmaped right now
      for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-@@ -1174,7 +1217,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1174,7 +1218,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
      if ((m_vmem + e_vmem) > ctx->max_vmem) {
          // Drop unused mappings
          for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
@@ -1780,7 +1818,7 @@ index ad457d1a6..b7fae3146 100644
              if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
                  drop_mmap(ctx, ctx->mmap + i);
              }
-@@ -1192,6 +1235,11 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1192,6 +1236,11 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
          FARF(HIGH, "prep-buf #%u : pass1 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
      }
  
@@ -1792,7 +1830,7 @@ index ad457d1a6..b7fae3146 100644
      if (!mmap_ok) {
          // Attempt defragmentation: drop 32-bit mappings and remap (pass 2)
          FARF(HIGH, "prep-bufs : dropping 32-bit mappings to defragment address space");
-@@ -1213,6 +1261,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1213,6 +1262,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
              FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
          }
      }
@@ -1800,7 +1838,7 @@ index ad457d1a6..b7fae3146 100644
  }
  
  static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
-@@ -1341,9 +1390,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+@@ -1341,9 +1391,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
      memset(ctx->dirty_ranges, 0, sizeof(ctx->dirty_ranges));
      htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
  
@@ -1812,7 +1850,7 @@ index ad457d1a6..b7fae3146 100644
  
      prep_tensors(ctx, bufs, tens, n_tens);
  
-@@ -1426,6 +1474,23 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+@@ -1426,6 +1475,23 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
  #define DSPQUEUE_POLL_TIMEOUT_USEC 100
  #define DSPQUEUE_POLL_COUNT        100
  
@@ -1836,7 +1874,7 @@ index ad457d1a6..b7fae3146 100644
  static void process_ops(struct htp_context * ctx) {
      dspqueue_t queue = ctx->dsp_queue;
      int err;
-@@ -1434,37 +1499,86 @@ static void process_ops(struct htp_context * ctx) {
+@@ -1434,37 +1500,91 @@ static void process_ops(struct htp_context * ctx) {
  
      vtcm_acquire(ctx);
  
@@ -1890,12 +1928,16 @@ index ad457d1a6..b7fae3146 100644
 -            FARF(ERROR, "dspqueue_read_noblock failed: 0x%08x", (unsigned) err);
 -            break;
 +        // Map this batch now (fast when the previous iteration prepared it), then look for the next one.
-+        {
++        // The descriptor block is validated here before anything reads it; process_opbatch repeats the full check.
++        if (dbuf.size >= (uint32_t) sizeof(struct htp_buf_desc) * req.n_bufs) {
 +            struct htp_buf_desc * bufs = (struct htp_buf_desc *) dbuf.ptr;
 +            htp_trace_event_start(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
 +            (void) prep_op_bufs(ctx, bufs, req.n_bufs, 0);
 +            ctx->mmap_inuse = bufs_mmap_mask(ctx, bufs, req.n_bufs);
++            memcpy(ctx->mmap_batch, ctx->mmap, sizeof(ctx->mmap));   // what this batch's ops may look at
 +            htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_BUFF, 0);
++        } else {
++            FARF(ERROR, "invalid opbatch memory block size %u (n-bufs %u)", dbuf.size, req.n_bufs);
          }
  
 -        if (r_size < sizeof(req) || n_dbufs != 1) {
@@ -1909,7 +1951,8 @@ index ad457d1a6..b7fae3146 100644
 +            uint32_t n_dbufs = 1;
 +            uint32_t flags   = 0;
 +            err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &next_dbuf, r_size, &r_size, (uint8_t *) &next_req);
-+            if (err == 0 && r_size >= sizeof(next_req) && n_dbufs == 1) {
++            if (err == 0 && r_size >= sizeof(next_req) && n_dbufs == 1 &&
++                next_dbuf.size >= (uint32_t) sizeof(struct htp_buf_desc) * next_req.n_bufs) {
 +                have_next = true;
 +                struct htp_buf_desc * nbufs = (struct htp_buf_desc *) next_dbuf.ptr;
 +                if (ctx->prep_stack && prep_op_bufs_fit(ctx, nbufs, next_req.n_bufs, ctx->mmap_inuse)) {
@@ -1943,10 +1986,10 @@ index ad457d1a6..b7fae3146 100644
  
      vtcm_release(ctx);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index fb15310cf..5dfda2754 100644
+index fb15310cf..898ec57cd 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-@@ -248,6 +248,175 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
+@@ -248,6 +248,179 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
  #include "hvx-mm-kernels-float.h"
  #include "hmx-mm-kernels-tiled.h"
  
@@ -1977,6 +2020,10 @@ index fb15310cf..5dfda2754 100644
 +}
 +
 +// unit u of segment sg = tile ct_start + u; group = up to HTP_MVID_GROUP consecutive tiles of one segment
++// x-elite port: the (expert, weight) segment lists of the streaming kernels live here, one list per HVX thread, not on
++// the 16 KB worker stacks (128 entries x 48 B would be a third of a stack).
++static struct htp_mvid_seg s_mvid_segs[HTP_MAX_NTHREADS][HTP_MM_MAX_PREFETCH * 8];
++
 +static void htp_mvid_stream(const htp_thread_t * th, struct htp_mm_context * mmctx, const struct htp_mvid_seg * segs,
 +                            uint32_t n_seg, uint32_t n_prefetch, uint8_t * vtcm_base, uint32_t vtcm_bytes,
 +                            const uint8_t * act_col, uint32_t group_req) {
@@ -2073,7 +2120,7 @@ index fb15310cf..5dfda2754 100644
 +    if (!kparams->mv_group || act_nrows != 1 || n_weights > HTP_MM_MAX_PREFETCH * 8) {
 +        return false;
 +    }
-+    struct htp_mvid_seg segs[HTP_MM_MAX_PREFETCH * 8];
++    struct htp_mvid_seg * segs = s_mvid_segs[ith];
 +    uint32_t n_seg = 0;
 +    for (uint32_t widx = 0; widx < n_weights; widx++) {
 +        const struct htp_tensor * restrict src_w = octx->src[widx];
@@ -2122,7 +2169,7 @@ index fb15310cf..5dfda2754 100644
  static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
      htp_matmul_preamble;
  
-@@ -398,9 +567,11 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+@@ -398,9 +571,11 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
                  dma_queue_pop_nowait(dma_q);
              }
          }
@@ -2137,7 +2184,7 @@ index fb15310cf..5dfda2754 100644
          }
      }
  
-@@ -408,6 +579,22 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+@@ -408,6 +583,22 @@ static void hvx_mv_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
          return;
      }
  
@@ -2160,7 +2207,7 @@ index fb15310cf..5dfda2754 100644
      for (uint32_t ct = ct_start; ct < ct_end; ct++) {
          const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
  
-@@ -459,6 +646,10 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+@@ -459,6 +650,10 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
      const uint32_t n_prefetch = kparams->n_prefetch;
      assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
  
@@ -2171,7 +2218,7 @@ index fb15310cf..5dfda2754 100644
      for (uint32_t widx = 0; widx < n_weights; widx++) {
          const struct htp_tensor * restrict src_w = octx->src[widx];
          const struct htp_tensor * restrict dst   = octx->dsts[widx];
-@@ -1380,11 +1571,11 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+@@ -1380,11 +1575,11 @@ static void hvx_mm_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
      }
  }
  
@@ -2185,7 +2232,7 @@ index fb15310cf..5dfda2754 100644
      const uint32_t src0_nrows      = mmctx->src0_row_end - mmctx->src0_row_start;  // src0 rows per expert
      const uint32_t src0_start_row  = mmctx->src0_row_start + src0_nrows_per_hvx * ith;
      const uint32_t src0_end_row    = MIN(src0_start_row + src0_nrows_per_hvx, mmctx->src0_row_end);
-@@ -1394,67 +1585,46 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+@@ -1394,67 +1589,46 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned
          return;
      }
  
@@ -2209,7 +2256,7 @@ index fb15310cf..5dfda2754 100644
      uint8_t * restrict act_data = mmctx->vtcm_act;
  
 -    for (uint32_t ie1 = 0; ie1 < n_aids; ++ie1) {  // for each expert
-+    struct htp_mvid_seg segs[HTP_MM_MAX_PREFETCH * 8];   // <= 32 experts x <= 4 weights: the host declines larger ops
++    struct htp_mvid_seg * segs = s_mvid_segs[ith];   // <= 32 experts x <= 4 weights: the host declines larger ops
 +    uint32_t n_seg = 0;
 +    const uint32_t tile_size = htp_tensor_get_tile_size(src0->type);
 +    const uint32_t aligned_tile_size = htp_tensor_get_tile_padded_size(src0->type);
@@ -2274,7 +2321,7 @@ index fb15310cf..5dfda2754 100644
  }
  
  static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-@@ -1467,27 +1637,27 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+@@ -1467,27 +1641,27 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
      const struct htp_tensor * restrict ids  = octx->src[n_weights + 1];
  
  
@@ -2291,7 +2338,7 @@ index fb15310cf..5dfda2754 100644
      uint8_t * restrict act_data = mmctx->vtcm_act;
  
 -    for (uint32_t ie1 = 0; ie1 < n_aids; ++ie1) {
-+    struct htp_mvid_seg segs[HTP_MM_MAX_PREFETCH * 8];
++    struct htp_mvid_seg * segs = s_mvid_segs[ith];
 +    uint32_t n_seg = 0;
 +    for (uint32_t ie1 = 0; ie1 < n_aids && n_seg < HTP_MM_MAX_PREFETCH * 8; ++ie1) {
          const int32_t eid = *(const int32_t *) ((const uint8_t *) ids->data + ie1 * ids->nb[0]);
@@ -2307,7 +2354,7 @@ index fb15310cf..5dfda2754 100644
  
              const uint32_t ne01 = src_w->ne[1];
              uint32_t start_row = 0;
-@@ -1507,43 +1677,25 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
+@@ -1507,43 +1681,25 @@ static void hvx_mv_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsign
              const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, end_row);
              if (src0_start_row >= src0_end_row) continue;
  
@@ -2320,7 +2367,7 @@ index fb15310cf..5dfda2754 100644
              const uint32_t n_k_tiles_w = src_w->ne[0] / htp_tensor_get_tile_k(src_w->type);
 -            const uint32_t tile_row_stride = n_k_tiles_w * tile_size;
 -            const uint32_t tile_row_transfer_size_aligned = n_k_tiles_w * aligned_tile_size;
- 
+-
 -            const uint32_t ct_start = src0_start_row / 32;
 -            const uint32_t ct_end   = (src0_end_row + 31) / 32;
 -
@@ -2332,7 +2379,7 @@ index fb15310cf..5dfda2754 100644
 -
 -            for (uint32_t ct = ct_start; ct < ct_end; ct++) {
 -                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
--
+ 
 -                int valid_rows = (int)dst->ne[0] - (int)(ct * 32);
 -                valid_rows = MIN(32, MAX(0, valid_rows));
 -
@@ -2364,7 +2411,7 @@ index fb15310cf..5dfda2754 100644
  }
  
  static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-@@ -3435,6 +3587,120 @@ static void transfer_activation_chunk_gathered_threaded(
+@@ -3435,6 +3591,120 @@ static void transfer_activation_chunk_gathered_threaded(
      work_queue_run(ctx->hvx_queue, worker_fn, &state, actual_hvx);
  }
  
@@ -2485,7 +2532,7 @@ index fb15310cf..5dfda2754 100644
  static void transfer_output_chunk_scattered_threaded(
              struct htp_context *ctx,
              float *dst,
-@@ -3493,7 +3759,11 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3493,7 +3763,11 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                           int mapping_stride,
                                           int m_start,
                                           int m_end,
@@ -2498,7 +2545,7 @@ index fb15310cf..5dfda2754 100644
      struct htp_thread_trace * tr = &ctx->trace[0];
      htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
  
-@@ -3532,13 +3802,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3532,13 +3806,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                    &size_per_n, &size_per_m, &size_per_mn);
  
      const size_t overhead = htp_mm_hmx_get_2d_overhead(/*pipeline=*/false, /*is_matmul_id=*/true);
@@ -2530,7 +2577,7 @@ index fb15310cf..5dfda2754 100644
      }
  
      const size_t weight_area_size = hex_align_up(n_chunk_n_cols * weight_row_stride, HTP_MM_HMX_TILE_SIZE);
-@@ -3553,6 +3835,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3553,6 +3839,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
      __fp16  *vtcm_output   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_area_size);
      void    *vtcm_scratch0 = vtcm_seq_alloc(&vtcm_ptr, scratch0_size);
      __fp16  *vtcm_scales   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
@@ -2538,7 +2585,7 @@ index fb15310cf..5dfda2754 100644
  
      vtcm_used = vtcm_ptr - (uint8_t *) ctx->vtcm_base;
      if (vtcm_used > vtcm_budget) {
-@@ -3562,6 +3845,17 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3562,6 +3849,17 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
  
      hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
  
@@ -2556,7 +2603,7 @@ index fb15310cf..5dfda2754 100644
      htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
  
      hmx_matmul_job_t job;
-@@ -3573,16 +3867,37 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3573,16 +3871,37 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
          const size_t n_rows = hex_smin((size_t) m_end - mr, m_chunk_n_rows);
          const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
  
@@ -2601,7 +2648,7 @@ index fb15310cf..5dfda2754 100644
          }
  
          for (int i = 0; i < n_chunk_cnt; ++i) {
-@@ -3621,6 +3936,13 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3621,6 +3940,13 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
          }
      }
  
@@ -2615,7 +2662,7 @@ index fb15310cf..5dfda2754 100644
      return 0;
  }
  
-@@ -3756,6 +4078,159 @@ int op_matmul(struct htp_ops_context * octx) {
+@@ -3756,6 +4082,159 @@ int op_matmul(struct htp_ops_context * octx) {
      return op_matmul_impl(octx);
  }
  
@@ -2775,7 +2822,7 @@ index fb15310cf..5dfda2754 100644
  static int hmx_mm_op_matmul_id(
      struct htp_ops_context * octx,
      struct htp_mm_context * mmctx
-@@ -3767,6 +4242,16 @@ static int hmx_mm_op_matmul_id(
+@@ -3767,6 +4246,16 @@ static int hmx_mm_op_matmul_id(
      const int n_ids = octx->src[2]->ne[0];
      const int n_as  = ne02;
  
@@ -2792,7 +2839,7 @@ index fb15310cf..5dfda2754 100644
      const bool mdev_split = (octx->ctx->mdev.count > 1) && htp_tensor_can_row_partition(dst, sizeof(float));
      if (octx->ctx->mdev.count > 1 && !mdev_split && octx->ctx->mdev.idx > 0) {
          return HTP_STATUS_OK;
-@@ -3779,6 +4264,7 @@ static int hmx_mm_op_matmul_id(
+@@ -3779,6 +4268,7 @@ static int hmx_mm_op_matmul_id(
      }
      const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
  
@@ -2800,7 +2847,7 @@ index fb15310cf..5dfda2754 100644
      uint32_t target_dev = 0;
      for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
          const int32_t cne1 = matrix_row_counts[cur_a];
-@@ -3810,7 +4296,8 @@ static int hmx_mm_op_matmul_id(
+@@ -3810,7 +4300,8 @@ static int hmx_mm_op_matmul_id(
                                     (int) src0->nb[1], (int) src0->type,
                                     kparams->tile_size, kparams->aligned_tile_size,
                                     matrix_rows, cur_a, mmctx->mapping_stride,
@@ -2810,7 +2857,7 @@ index fb15310cf..5dfda2754 100644
          if (ret != 0) {
              FARF(ERROR, "HMX matmul failed for expert %u, error %d\n", cur_a, ret);
              return HTP_STATUS_NO_SUPPORT;
-@@ -3922,6 +4409,25 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3922,6 +4413,25 @@ static int hmx_mm_op_matmul_id_nx(
      const struct htp_tensor * restrict act  = octx->src[n_weights];
      const int n_as = src0->ne[2];
  
@@ -2836,7 +2883,7 @@ index fb15310cf..5dfda2754 100644
      bool mdev_split = (octx->ctx->mdev.count > 1);
      for (uint32_t p = 0; p < n_weights && mdev_split; ++p) {
          const struct htp_tensor * restrict dst = octx->dsts[p];
-@@ -3938,6 +4444,7 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3938,6 +4448,7 @@ static int hmx_mm_op_matmul_id_nx(
      }
      const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
  
@@ -2844,7 +2891,7 @@ index fb15310cf..5dfda2754 100644
      uint32_t target_dev = 0;
      for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
          const int32_t cne1 = matrix_row_counts[cur_a];
-@@ -3959,6 +4466,7 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3959,6 +4470,7 @@ static int hmx_mm_op_matmul_id_nx(
          }
          if (m_start >= m_end) continue;
  
@@ -2852,7 +2899,7 @@ index fb15310cf..5dfda2754 100644
          for (uint32_t p = 0; p < n_weights; ++p) {
              const struct htp_tensor * restrict src_w = octx->src[p];
              const struct htp_tensor * restrict dst   = octx->dsts[p];
-@@ -3974,7 +4482,9 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3974,7 +4486,9 @@ static int hmx_mm_op_matmul_id_nx(
                                         (int) src_w->nb[1], (int) src_w->type,
                                         kparams->tile_size, kparams->aligned_tile_size,
                                         matrix_rows, cur_a, mmctx->mapping_stride,
@@ -2883,8 +2930,180 @@ index 0c16fe7b8..f1fdddb08 100644
  
      int32_t  m_chunk;            // Row chunk size (M chunk)
      int32_t  n_chunk;            // Col chunk size (N chunk)
+diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
+new file mode 100644
+index 000000000..e7dca554b
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2023-2026 The ggml authors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
+new file mode 100644
+index 000000000..fdb8b3f22
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: MIT
++ * Qf32 convolution and four-tap weight deinterleave adapted from llama.cpp,
++ * commit 94256114c229674ef96e76eb2dea596e65b43818, ggml-hexagon/htp/ssm-conv.c.
++ * See LICENSE.llama.cpp. Token-major carry follows the verified direct prototype.
++ */
++#include "kernel.h"
++#include <hexagon_types.h>
++#include <hexagon_protos.h>
++#include <hvx_hexagon_protos.h>
++
++void prefill4_hvx(const float *restrict x, const float *restrict old,
++                 const float *restrict weight, float *restrict y, float *restrict next,
++                 unsigned tokens, unsigned channels, unsigned tree_order) {
++    union { HVX_Vector vec[3]; float f[3][32]; } history[KDA_MAX_C/32];
++    HVX_Vector wt[KDA_MAX_C/32][4];
++    kda_phase_begin(KDA_PREP);
++    for (unsigned c = 0; c < channels; c += 32) {
++        const unsigned block = c / 32;
++        const HVX_Vector *w = (const HVX_Vector *)(weight + 4*c);
++        HVX_VectorPair p01 = Q6_W_vdeal_VVR(w[1], w[0], -4);
++        HVX_VectorPair p23 = Q6_W_vdeal_VVR(w[3], w[2], -4);
++        HVX_VectorPair p02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
++        HVX_VectorPair p13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
++        wt[block][0] = Q6_V_lo_W(p02);
++        wt[block][1] = Q6_V_lo_W(p13);
++        wt[block][2] = Q6_V_hi_W(p02);
++        wt[block][3] = Q6_V_hi_W(p13);
++        for (unsigned j = 0; j < 32; ++j) {
++            history[block].f[0][j] = old[3*(c+j)];
++            history[block].f[1][j] = old[3*(c+j)+1];
++            history[block].f[2][j] = old[3*(c+j)+2];
++        }
++    }
++    kda_phase_end(KDA_PREP);
++    kda_phase_begin(KDA_CONV);
++    for (unsigned c = 0; c < channels; c += 32) {
++        const unsigned block = c / 32;
++        HVX_Vector h0 = history[block].vec[0], h1 = history[block].vec[1], h2 = history[block].vec[2];
++        const HVX_Vector w0 = wt[block][0], w1 = wt[block][1], w2 = wt[block][2], w3 = wt[block][3];
++        #pragma clang loop unroll_count(4)
++        for (unsigned t = 0; t < tokens; ++t) {
++            HVX_Vector x3 = *(const HVX_Vector *)(x + t*channels + c);
++            HVX_Vector sum;
++            if (tree_order) {
++                // stock d_conv == 4 decode kernel (ssm-conv.c): (h0w0 + h1w1) + (h2w2 + x3w3)
++                HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(h0, w0), Q6_Vqf32_vmpy_VsfVsf(h1, w1));
++                HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(h2, w2), Q6_Vqf32_vmpy_VsfVsf(x3, w3));
++                sum = Q6_Vqf32_vadd_Vqf32Vqf32(a, b);
++            } else {
++                // stock prefill kernel: acc = 0; acc += x_j * w_j for j = 0..3
++                sum = Q6_V_vzero();   // same bits as the stock zero start (sf 0.0)
++                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(h0, w0));
++                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(h1, w1));
++                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(h2, w2));
++                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(x3, w3));
++            }
++            *(HVX_Vector *)(y + t*channels + c) = Q6_Vsf_equals_Vqf32(sum);
++            h0 = h1; h1 = h2; h2 = x3;
++        }
++    }
++    kda_phase_end(KDA_CONV);
++    kda_phase_begin(KDA_STATE);
++    for (unsigned c = 0; c < channels; c += 32) {
++        const unsigned block = c / 32;
++        const float *last = x + (tokens-1)*channels + c;
++        HVX_Vector r2 = *(const HVX_Vector *)last;
++        HVX_Vector r1 = tokens >= 2 ? *(const HVX_Vector *)(last - channels)
++                                    : history[block].vec[2];
++        HVX_Vector r0 = tokens >= 3 ? *(const HVX_Vector *)(last - 2*channels)
++                                    : history[block].vec[tokens];
++
++        // Form eight (r0, r1, r2, pad) quads in each vector.
++        HVX_VectorPair ab = Q6_W_vshuff_VVR(r1, r0, -4);
++        HVX_VectorPair cc = Q6_W_vshuff_VVR(r2, r2, -4);
++        HVX_VectorPair lo = Q6_W_vshuff_VVR(Q6_V_lo_W(cc), Q6_V_lo_W(ab), -8);
++        HVX_VectorPair hi = Q6_W_vshuff_VVR(Q6_V_hi_W(cc), Q6_V_hi_W(ab), -8);
++        HVX_Vector q0 = Q6_V_lo_W(lo), q1 = Q6_V_hi_W(lo);
++        HVX_Vector q2 = Q6_V_lo_W(hi), q3 = Q6_V_hi_W(hi);
++
++        // Reverse delta compacts the 24 live words into the low 96 bytes.
++        // Tracing output word i backwards through strides 16,8,4,2,1
++        // routes it to input word i+i/3. Each byte of a word follows that route.
++        static const HVX_Vector compact = {
++            0x00000000, 0x00000000, 0x00000000, 0x10101010,
++            0x04040404, 0x0c0c0c0c, 0x20202020, 0x2c2c2c2c,
++            0x08080808, 0x10101010, 0x18181818, 0x18181818,
++            0x44444444, 0x44444444, 0x58585858, 0x54545454,
++            0x10101010, 0x10101010, 0x20202020, 0x20202020,
++            0x34343434, 0x3c3c3c3c, 0x30303030, 0x2c2c2c2c,
++            0x08080808, 0x00000000, 0x08080808, 0x08080808,
++            0x34343434, 0x24242424, 0x28282828, 0x24242424
++        };
++        HVX_Vector a = Q6_V_vrdelta_VV(q0, compact);
++        HVX_Vector b = Q6_V_vrdelta_VV(q1, compact);
++        HVX_Vector c2 = Q6_V_vrdelta_VV(q2, compact);
++        HVX_Vector d = Q6_V_vrdelta_VV(q3, compact);
++
++        // Put the low 96 bytes of the left chunk at the high end, then
++        // splice 96+32, 64+64 and 32+96 bytes into three aligned stores.
++        HVX_Vector *dst = (HVX_Vector *)(next + 3*c);
++        dst[0] = Q6_V_valign_VVR(b, Q6_V_vror_VR(a, 96), 32);
++        dst[1] = Q6_V_valign_VVR(c2, Q6_V_vror_VR(b, 96), 64);
++        dst[2] = Q6_V_valign_VVR(d, Q6_V_vror_VR(c2, 96), 96);
++    }
++    kda_phase_end(KDA_STATE);
++}
+diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
+new file mode 100644
+index 000000000..e23421e56
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
+@@ -0,0 +1,27 @@
++#ifndef HEXAGON_PREFILL4_H
++#define HEXAGON_PREFILL4_H
++
++#include <stdint.h>
++
++// One prepared token-major tile (row stride = channels); all buffers are disjoint
++// and 128B aligned. 1 <= tokens <= 1024; channels is 32, 64, 96 or 128.
++// old and next are [channel][3]; weight is [channel][4]; x and y are
++// [token][channel]. Order taps old0, old1, old2, x0 at the first token.
++enum { KDA_MAX_T = 1024, KDA_MAX_C = 128, KDA_STAGES = 3 };
++enum { KDA_PREP, KDA_CONV, KDA_STATE };
++
++void prefill4_hvx(const float *restrict x, const float *restrict old,
++                 const float *restrict weight, float *restrict y, float *restrict next,
++                 unsigned tokens, unsigned channels, unsigned tree_order);
++
++// Phase cycles use separate unscored binaries. The latency score measures the
++// full call with these hooks compiled out; phases are contiguous, once each.
++#ifdef KDA_PHASE_PROFILE
++void kda_phase_begin(unsigned);
++void kda_phase_end(unsigned);
++#else
++#define kda_phase_begin(i) ((void)(i))
++#define kda_phase_end(i) ((void)(i))
++#endif
++
++#endif
 diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.c b/ggml/src/ggml-hexagon/htp/ssm-conv.c
-index d75304fef..55c838eaa 100644
+index d75304fef..7fed2156d 100644
 --- a/ggml/src/ggml-hexagon/htp/ssm-conv.c
 +++ b/ggml/src/ggml-hexagon/htp/ssm-conv.c
 @@ -20,6 +20,8 @@
@@ -2921,7 +3140,7 @@ index d75304fef..55c838eaa 100644
 +        return false;
 +    }
 +    for (uint32_t i = 0; i < HTP_MAX_MMAPS; ++i) {
-+        const struct htp_mmap * m = &ctx->mmap[i];
++        const struct htp_mmap * m = &ctx->mmap_batch[i];   // the batch's snapshot, stable while the op runs
 +        if (!(m->flags & HTP_BUF_EXTENDED) && m->size >= bytes &&
 +            t->data >= m->base && t->data - m->base <= m->size - bytes) {
 +            return true;
@@ -3265,175 +3484,3 @@ index c0ee6fa03..ad248e9b7 100644
      cb(conv_output_proper, "conv_output_raw", il);
  
      ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
-new file mode 100644
-index 000000000..e7dca554b
---- /dev/null
-+++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
-@@ -0,0 +1,21 @@
-+MIT License
-+
-+Copyright (c) 2023-2026 The ggml authors
-+
-+Permission is hereby granted, free of charge, to any person obtaining a copy
-+of this software and associated documentation files (the "Software"), to deal
-+in the Software without restriction, including without limitation the rights
-+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-+copies of the Software, and to permit persons to whom the Software is
-+furnished to do so, subject to the following conditions:
-+
-+The above copyright notice and this permission notice shall be included in all
-+copies or substantial portions of the Software.
-+
-+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-+SOFTWARE.
-diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
-new file mode 100644
-index 000000000..fdb8b3f22
---- /dev/null
-+++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
-@@ -0,0 +1,106 @@
-+/* SPDX-License-Identifier: MIT
-+ * Qf32 convolution and four-tap weight deinterleave adapted from llama.cpp,
-+ * commit 94256114c229674ef96e76eb2dea596e65b43818, ggml-hexagon/htp/ssm-conv.c.
-+ * See LICENSE.llama.cpp. Token-major carry follows the verified direct prototype.
-+ */
-+#include "kernel.h"
-+#include <hexagon_types.h>
-+#include <hexagon_protos.h>
-+#include <hvx_hexagon_protos.h>
-+
-+void prefill4_hvx(const float *restrict x, const float *restrict old,
-+                 const float *restrict weight, float *restrict y, float *restrict next,
-+                 unsigned tokens, unsigned channels, unsigned tree_order) {
-+    union { HVX_Vector vec[3]; float f[3][32]; } history[KDA_MAX_C/32];
-+    HVX_Vector wt[KDA_MAX_C/32][4];
-+    kda_phase_begin(KDA_PREP);
-+    for (unsigned c = 0; c < channels; c += 32) {
-+        const unsigned block = c / 32;
-+        const HVX_Vector *w = (const HVX_Vector *)(weight + 4*c);
-+        HVX_VectorPair p01 = Q6_W_vdeal_VVR(w[1], w[0], -4);
-+        HVX_VectorPair p23 = Q6_W_vdeal_VVR(w[3], w[2], -4);
-+        HVX_VectorPair p02 = Q6_W_vdeal_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -4);
-+        HVX_VectorPair p13 = Q6_W_vdeal_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -4);
-+        wt[block][0] = Q6_V_lo_W(p02);
-+        wt[block][1] = Q6_V_lo_W(p13);
-+        wt[block][2] = Q6_V_hi_W(p02);
-+        wt[block][3] = Q6_V_hi_W(p13);
-+        for (unsigned j = 0; j < 32; ++j) {
-+            history[block].f[0][j] = old[3*(c+j)];
-+            history[block].f[1][j] = old[3*(c+j)+1];
-+            history[block].f[2][j] = old[3*(c+j)+2];
-+        }
-+    }
-+    kda_phase_end(KDA_PREP);
-+    kda_phase_begin(KDA_CONV);
-+    for (unsigned c = 0; c < channels; c += 32) {
-+        const unsigned block = c / 32;
-+        HVX_Vector h0 = history[block].vec[0], h1 = history[block].vec[1], h2 = history[block].vec[2];
-+        const HVX_Vector w0 = wt[block][0], w1 = wt[block][1], w2 = wt[block][2], w3 = wt[block][3];
-+        #pragma clang loop unroll_count(4)
-+        for (unsigned t = 0; t < tokens; ++t) {
-+            HVX_Vector x3 = *(const HVX_Vector *)(x + t*channels + c);
-+            HVX_Vector sum;
-+            if (tree_order) {
-+                // stock d_conv == 4 decode kernel (ssm-conv.c): (h0w0 + h1w1) + (h2w2 + x3w3)
-+                HVX_Vector a = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(h0, w0), Q6_Vqf32_vmpy_VsfVsf(h1, w1));
-+                HVX_Vector b = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(h2, w2), Q6_Vqf32_vmpy_VsfVsf(x3, w3));
-+                sum = Q6_Vqf32_vadd_Vqf32Vqf32(a, b);
-+            } else {
-+                // stock prefill kernel: acc = 0; acc += x_j * w_j for j = 0..3
-+                sum = Q6_V_vzero();   // same bits as the stock zero start (sf 0.0)
-+                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(h0, w0));
-+                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(h1, w1));
-+                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(h2, w2));
-+                sum = Q6_Vqf32_vadd_Vqf32Vqf32(sum, Q6_Vqf32_vmpy_VsfVsf(x3, w3));
-+            }
-+            *(HVX_Vector *)(y + t*channels + c) = Q6_Vsf_equals_Vqf32(sum);
-+            h0 = h1; h1 = h2; h2 = x3;
-+        }
-+    }
-+    kda_phase_end(KDA_CONV);
-+    kda_phase_begin(KDA_STATE);
-+    for (unsigned c = 0; c < channels; c += 32) {
-+        const unsigned block = c / 32;
-+        const float *last = x + (tokens-1)*channels + c;
-+        HVX_Vector r2 = *(const HVX_Vector *)last;
-+        HVX_Vector r1 = tokens >= 2 ? *(const HVX_Vector *)(last - channels)
-+                                    : history[block].vec[2];
-+        HVX_Vector r0 = tokens >= 3 ? *(const HVX_Vector *)(last - 2*channels)
-+                                    : history[block].vec[tokens];
-+
-+        // Form eight (r0, r1, r2, pad) quads in each vector.
-+        HVX_VectorPair ab = Q6_W_vshuff_VVR(r1, r0, -4);
-+        HVX_VectorPair cc = Q6_W_vshuff_VVR(r2, r2, -4);
-+        HVX_VectorPair lo = Q6_W_vshuff_VVR(Q6_V_lo_W(cc), Q6_V_lo_W(ab), -8);
-+        HVX_VectorPair hi = Q6_W_vshuff_VVR(Q6_V_hi_W(cc), Q6_V_hi_W(ab), -8);
-+        HVX_Vector q0 = Q6_V_lo_W(lo), q1 = Q6_V_hi_W(lo);
-+        HVX_Vector q2 = Q6_V_lo_W(hi), q3 = Q6_V_hi_W(hi);
-+
-+        // Reverse delta compacts the 24 live words into the low 96 bytes.
-+        // Tracing output word i backwards through strides 16,8,4,2,1
-+        // routes it to input word i+i/3. Each byte of a word follows that route.
-+        static const HVX_Vector compact = {
-+            0x00000000, 0x00000000, 0x00000000, 0x10101010,
-+            0x04040404, 0x0c0c0c0c, 0x20202020, 0x2c2c2c2c,
-+            0x08080808, 0x10101010, 0x18181818, 0x18181818,
-+            0x44444444, 0x44444444, 0x58585858, 0x54545454,
-+            0x10101010, 0x10101010, 0x20202020, 0x20202020,
-+            0x34343434, 0x3c3c3c3c, 0x30303030, 0x2c2c2c2c,
-+            0x08080808, 0x00000000, 0x08080808, 0x08080808,
-+            0x34343434, 0x24242424, 0x28282828, 0x24242424
-+        };
-+        HVX_Vector a = Q6_V_vrdelta_VV(q0, compact);
-+        HVX_Vector b = Q6_V_vrdelta_VV(q1, compact);
-+        HVX_Vector c2 = Q6_V_vrdelta_VV(q2, compact);
-+        HVX_Vector d = Q6_V_vrdelta_VV(q3, compact);
-+
-+        // Put the low 96 bytes of the left chunk at the high end, then
-+        // splice 96+32, 64+64 and 32+96 bytes into three aligned stores.
-+        HVX_Vector *dst = (HVX_Vector *)(next + 3*c);
-+        dst[0] = Q6_V_valign_VVR(b, Q6_V_vror_VR(a, 96), 32);
-+        dst[1] = Q6_V_valign_VVR(c2, Q6_V_vror_VR(b, 96), 64);
-+        dst[2] = Q6_V_valign_VVR(d, Q6_V_vror_VR(c2, 96), 96);
-+    }
-+    kda_phase_end(KDA_STATE);
-+}
-diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
-new file mode 100644
-index 000000000..e23421e56
---- /dev/null
-+++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
-@@ -0,0 +1,27 @@
-+#ifndef HEXAGON_PREFILL4_H
-+#define HEXAGON_PREFILL4_H
-+
-+#include <stdint.h>
-+
-+// One prepared token-major tile (row stride = channels); all buffers are disjoint
-+// and 128B aligned. 1 <= tokens <= 1024; channels is 32, 64, 96 or 128.
-+// old and next are [channel][3]; weight is [channel][4]; x and y are
-+// [token][channel]. Order taps old0, old1, old2, x0 at the first token.
-+enum { KDA_MAX_T = 1024, KDA_MAX_C = 128, KDA_STAGES = 3 };
-+enum { KDA_PREP, KDA_CONV, KDA_STATE };
-+
-+void prefill4_hvx(const float *restrict x, const float *restrict old,
-+                 const float *restrict weight, float *restrict y, float *restrict next,
-+                 unsigned tokens, unsigned channels, unsigned tree_order);
-+
-+// Phase cycles use separate unscored binaries. The latency score measures the
-+// full call with these hooks compiled out; phases are contiguous, once each.
-+#ifdef KDA_PHASE_PROFILE
-+void kda_phase_begin(unsigned);
-+void kda_phase_end(unsigned);
-+#else
-+#define kda_phase_begin(i) ((void)(i))
-+#define kda_phase_end(i) ((void)(i))
-+#endif
-+
-+#endif
