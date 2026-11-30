@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index c38d0005c..8bf1725b2 100644
+index c38d0005c..d9b5777aa 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -137,6 +137,16 @@ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
@@ -13,7 +13,7 @@ index c38d0005c..8bf1725b2 100644
 +int    opt_topk_fold     = 0; // ARGSORT + VIEW(first k) solved as TOP_K (GGML_HEXAGON_TOPK_FOLD); default 0: ties in the router scores may order differently from the quicksort (texts identical on the tested prompts, sessions 5-6; decode +1.6%)
 +int    opt_mv_group      = 0; // decode matmul: weight column tiles per DMA descriptor, one ring for all weights of an NX op (GGML_HEXAGON_MV_GROUP); 0 = stock ring (default: grouping only helps the 8192-row NX op and slows every smaller dense op)
 +size_t opt_batch_vmem    = 0; // cap on the buffer bytes of one op batch (GGML_HEXAGON_BATCH_VMEM, MiB); 0 = max_vmem
-+int    opt_mmid_prep     = 7; // MoE HMX prefill prep bits (GGML_HEXAGON_MMID_PREP), default 7 (all on: p512 +20.8 %, p1024 +17.3 %, text exact on the X Elite, session 6): 1 = stage the expert's activation once for both NX weights, 2 = keep the first weight DMA in flight during the activation convert, 4 = reuse the per-expert chunk plan (skips ~64 64-bit divisions per call); 0 = stock order
++int    opt_mmid_prep     = 7; // MoE HMX prefill prep bits (GGML_HEXAGON_MMID_PREP), default 7 (all on: p512 +20.8 %, p1024 +17.3 %, text exact on the X Elite, session 6): 1 = stage the expert's activation once for both NX weights, 2 = keep the first weight DMA in flight during the activation convert, 4 = reuse the per-expert chunk plan (skips ~64 64-bit divisions per call), 8 = carry the HMX job and the output scatter into the next expert's first HVX dispatch (M5); 0 = stock order
 +int    opt_mmid_hmx_min_rows = 0; // MUL_MAT_ID: use HVX below this many activation rows per expert (GGML_HEXAGON_MMID_HMX_MIN_ROWS), 0 = stock
 +int    opt_conv_fold     = 1; // decode-time direct ssm-conv fold (CONCAT+CPY+SSM_CONV[+SILU]), 0 = off (GGML_HEXAGON_CONV_FOLD)
  int    opt_ar_select     = 2; // 2 = fused ALLREDUCE+ADD (default), 1 = unfused ALLREDUCE, 0 = fallback to CPY+FENCE
@@ -1986,7 +1986,7 @@ index ad457d1a6..19d1009d8 100644
  
      vtcm_release(ctx);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index fb15310cf..898ec57cd 100644
+index fb15310cf..16a723d08 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -248,6 +248,179 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
@@ -2370,7 +2370,7 @@ index fb15310cf..898ec57cd 100644
 -
 -            const uint32_t ct_start = src0_start_row / 32;
 -            const uint32_t ct_end   = (src0_end_row + 31) / 32;
--
+ 
 -            uint32_t push_ct = ct_start;
 -            for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
 -                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_row_transfer_size_aligned, src0_row + push_ct * tile_row_stride),
@@ -2379,7 +2379,7 @@ index fb15310cf..898ec57cd 100644
 -
 -            for (uint32_t ct = ct_start; ct < ct_end; ct++) {
 -                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
- 
+-
 -                int valid_rows = (int)dst->ne[0] - (int)(ct * 32);
 -                valid_rows = MIN(32, MAX(0, valid_rows));
 -
@@ -2411,7 +2411,92 @@ index fb15310cf..898ec57cd 100644
  }
  
  static void hvx_mm_id_nx_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-@@ -3435,6 +3591,120 @@ static void transfer_activation_chunk_gathered_threaded(
+@@ -2329,13 +2485,31 @@ static inline tiled_dequant_task_fn_t hmx_get_dequant_worker_fn(int weight_type,
+     }
+ }
+ 
++// x-elite port (M5): the HMX job and the output scatter of the previous hmx_mm_id_2d_f32 call are carried into the
++// next call and finished inside its first HVX dispatch (the convert, or the first dequant), so one dispatch per expert
++// call disappears and the HMX job overlaps the next call's setup and DMA waits. The pending job reads the fp16 act
++// area and scratch0 of the previous carve, so the next call may only defer into a dispatch after it popped the job,
++// and the carve must be identical (layout_key); otherwise the pending work is flushed synchronously first.
++typedef struct {
++    output_transfer_scattered_task_state_t * scatter;   // the carried scatter, or NULL
++    work_queue_func_t                        inner_fn;
++    void *                                   inner;
++} hmx_mmid_fused_state_t;
++
++static void hmx_mmid_fused_worker_fn(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
++    hmx_mmid_fused_state_t * st = data;
++    if (st->scatter) transfer_output_chunk_scattered_worker_fn(th, n, i, st->scatter);
++    if (st->inner_fn) st->inner_fn(th, n, i, st->inner);
++}
++
+ static void dequantize_tiled_weight_chunk_to_fp16_tiles(
+         struct htp_context *ctx, __fp16 *vtcm_dst,
+         const void *weight_src_ddr,
+         int n_cols, int k_block,
+         size_t row_stride, int weight_type,
+         int n_k_tiles, struct fastdiv_values n_k_tiles_div,
+-        tiled_dequant_task_fn_t dequant_worker_fn, int n_hvx) {
++        tiled_dequant_task_fn_t dequant_worker_fn, int n_hvx,
++        output_transfer_scattered_task_state_t **carry, int *carry_hmx) {   // x-elite port (M5): NULL = plain
+ 
+     if (!dequant_worker_fn) {
+         return;
+@@ -2368,7 +2542,14 @@ static void dequantize_tiled_weight_chunk_to_fp16_tiles(
+     state.aligned_tile_size = htp_tensor_get_tile_padded_size(weight_type);
+ 
+     int n_tasks = hex_smin((int) state.n_tasks, n_hvx);
+-    work_queue_run(ctx->hvx_queue, dequantize_tiled_worker_loop, &state, n_tasks);
++    if (carry && *carry) {
++        if (carry_hmx && *carry_hmx) { hmx_queue_pop(ctx->hmx_queue); *carry_hmx = 0; }
++        hmx_mmid_fused_state_t fs = { *carry, dequantize_tiled_worker_loop, &state };
++        work_queue_run(ctx->hvx_queue, hmx_mmid_fused_worker_fn, &fs, n_hvx);
++        *carry = NULL;
++    } else {
++        work_queue_run(ctx->hvx_queue, dequantize_tiled_worker_loop, &state, n_tasks);
++    }
+ }
+ 
+ typedef struct {
+@@ -2760,7 +2941,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                 dequantize_tiled_weight_chunk_to_fp16_tiles(
+                     ctx, vtcm_weight_bufs[i % 4], curr_raw,
+                     n_cols, k, row_stride, weight_type,
+-                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx);
++                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx, NULL, NULL);
+ 
+                 // 3. push A_{i+2} (if i+2 < n_chunk_cnt)
+                 if (i + 2 < n_chunk_cnt) {
+@@ -2847,7 +3028,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
+                 dequantize_tiled_weight_chunk_to_fp16_tiles(
+                     ctx, vtcm_weight_bufs[i % 2], curr_raw,
+                     n_cols, k, row_stride, weight_type,
+-                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx);
++                    n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx, NULL, NULL);
+ 
+                 // Start weight DMA for the next chunk early
+                 const size_t nc_next = nc + n_chunk_n_cols;
+@@ -3056,7 +3237,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
+                     dequantize_tiled_weight_chunk_to_fp16_tiles(
+                         ctx, vtcm_weight_bufs[i % 4], curr_raw,
+                         n_cols, k, row_stride, weight_type,
+-                        n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx);
++                        n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx, NULL, NULL);
+ 
+                     if (i + 2 < n_chunk_cnt) {
+                         const uint32_t height_p2 = is_tiled ? hmx_ceil_div(n_cols_p2, 32) * n_weight_tiles : n_cols_p2;
+@@ -3151,7 +3332,7 @@ static int hmx_mm_nx_2d_f32(struct htp_ops_context * octx, const struct htp_mm_k
+                     dequantize_tiled_weight_chunk_to_fp16_tiles(
+                         ctx, vtcm_weight_bufs[i % 2], curr_raw,
+                         n_cols, k, row_stride, weight_type,
+-                        n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx);
++                        n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx, NULL, NULL);
+ 
+                     const size_t nc_next = nc + n_chunk_n_cols;
+                     if (nc_next < n) {
+@@ -3435,6 +3616,144 @@ static void transfer_activation_chunk_gathered_threaded(
      work_queue_run(ctx->hvx_queue, worker_fn, &state, actual_hvx);
  }
  
@@ -2470,6 +2555,22 @@ index fb15310cf..898ec57cd 100644
 +    size_t m_chunk_n_rows, n_chunk_n_cols;
 +};
 +
++struct hmx_mmid_pending {
++    int                                    valid;
++    int                                    hmx_pushed;
++    hmx_matmul_job_t                       job;
++    output_transfer_scattered_task_state_t scatter;
++    int                                    n_tasks;
++    size_t                                 layout_key[4];
++};
++
++static void hmx_mmid_flush_pending(struct htp_context * ctx, struct hmx_mmid_pending * p) {
++    if (!p || !p->valid) return;
++    if (p->hmx_pushed) { hmx_queue_pop(ctx->hmx_queue); p->hmx_pushed = 0; }
++    work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &p->scatter, p->n_tasks);
++    p->valid = 0;
++}
++
 +static bool transfer_activation_chunk_staged_threaded(
 +            struct htp_context *ctx,
 +            dma_queue *dma_q,
@@ -2488,7 +2589,8 @@ index fb15310cf..898ec57cd 100644
 +            int cne1,
 +            int n_hvx,
 +            int k_valid,
-+            struct hmx_early_prefetch *pf) {
++            struct hmx_early_prefetch *pf,
++            output_transfer_scattered_task_state_t **carry, int *carry_hmx) {   // x-elite port (M5)
 +    if (n_rows <= 0) return true;
 +    const struct fastdiv_values ne11_div = ne11 > 1 ? init_fastdiv_values(ne11) : (struct fastdiv_values){0, 0};
 +    const size_t row_bytes = (size_t) k_block * sizeof(float);
@@ -2525,14 +2627,21 @@ index fb15310cf..898ec57cd 100644
 +        .n_rows = (uint32_t) n_rows, .n_rows_valid = (uint32_t) (n_rows_valid > 0 ? n_rows_valid : 0),
 +        .k_block = k_block, .k_valid = k_valid,
 +    };
-+    work_queue_run(ctx->hvx_queue, transfer_activation_chunk_staged_worker_fn, &state, actual_hvx);
++    if (carry && *carry) {
++        if (carry_hmx && *carry_hmx) { hmx_queue_pop(ctx->hmx_queue); *carry_hmx = 0; }
++        hmx_mmid_fused_state_t fs = { *carry, transfer_activation_chunk_staged_worker_fn, &state };
++        work_queue_run(ctx->hvx_queue, hmx_mmid_fused_worker_fn, &fs, n_hvx);
++        *carry = NULL;
++    } else {
++        work_queue_run(ctx->hvx_queue, transfer_activation_chunk_staged_worker_fn, &state, actual_hvx);
++    }
 +    return true;
 +}
 +
  static void transfer_output_chunk_scattered_threaded(
              struct htp_context *ctx,
              float *dst,
-@@ -3493,7 +3763,11 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3493,7 +3812,12 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                           int mapping_stride,
                                           int m_start,
                                           int m_end,
@@ -2541,11 +2650,12 @@ index fb15310cf..898ec57cd 100644
 +                                         int m1_mode,     // x-elite port: 0 = staged gather (M1), 1 = stage + direct convert (diag), 2 = direct gather
 +                                         struct hmx_mmid_act_cache *act_cache,   // x-elite port (P8): NULL = no reuse
 +                                         int early_wdma,                         // x-elite port (P10): weight DMA during the act convert
-+                                         struct hmx_mmid_plan_cache *plan) {     // x-elite port (P9): 4 slots or NULL
++                                         struct hmx_mmid_plan_cache *plan,       // x-elite port (P9): 4 slots or NULL
++                                         struct hmx_mmid_pending *pending) {     // x-elite port (M5): carried HMX job + scatter, or NULL
      struct htp_thread_trace * tr = &ctx->trace[0];
      htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
  
-@@ -3532,13 +3806,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3532,13 +3856,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                    &size_per_n, &size_per_m, &size_per_mn);
  
      const size_t overhead = htp_mm_hmx_get_2d_overhead(/*pipeline=*/false, /*is_matmul_id=*/true);
@@ -2577,7 +2687,7 @@ index fb15310cf..898ec57cd 100644
      }
  
      const size_t weight_area_size = hex_align_up(n_chunk_n_cols * weight_row_stride, HTP_MM_HMX_TILE_SIZE);
-@@ -3553,6 +3839,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3553,6 +3889,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
      __fp16  *vtcm_output   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_area_size);
      void    *vtcm_scratch0 = vtcm_seq_alloc(&vtcm_ptr, scratch0_size);
      __fp16  *vtcm_scales   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
@@ -2585,7 +2695,7 @@ index fb15310cf..898ec57cd 100644
  
      vtcm_used = vtcm_ptr - (uint8_t *) ctx->vtcm_base;
      if (vtcm_used > vtcm_budget) {
-@@ -3562,6 +3849,17 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3562,6 +3899,33 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
  
      hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
  
@@ -2600,10 +2710,26 @@ index fb15310cf..898ec57cd 100644
 +        act_cache->valid = 0;
 +    }
 +
++    // x-elite port (M5): a job carried from the previous call is finished inside this call's first HVX dispatch when
++    // the VTCM carve is the same (its fp16 output still sits in vtcm_output); otherwise it is flushed here.
++    const size_t layout_key[4] = { weight_area_size, act_area_size, output_area_size, scratch0_size };
++    output_transfer_scattered_task_state_t * carry = NULL;
++    int carry_hmx = 0;
++    if (pending && pending->valid) {
++        if (memcmp(pending->layout_key, layout_key, sizeof(layout_key)) != 0) {
++            hmx_mmid_flush_pending(ctx, pending);
++        } else {
++            carry = &pending->scatter;
++            carry_hmx = pending->hmx_pushed;
++            pending->hmx_pushed = 0;   // popped by whichever dispatch takes the carry
++            pending->valid = 0;
++        }
++    }
++
      htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
  
      hmx_matmul_job_t job;
-@@ -3573,16 +3871,37 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3573,16 +3937,42 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
          const size_t n_rows = hex_smin((size_t) m_end - mr, m_chunk_n_rows);
          const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
  
@@ -2633,9 +2759,14 @@ index fb15310cf..898ec57cd 100644
 +                staged_ok = transfer_activation_chunk_staged_threaded(
 +                    ctx, weight_dma, vtcm_f16_act, vtcm_stage, activation, (int) mr, (int) n_rows, k,
 +                    matrix_rows, cur_a, mapping_stride, ne11, act_nb1, act_nb2, cne1, n_hvx, k_valid,
-+                    (early_wdma && n > 0) ? &pf : NULL);
++                    (early_wdma && n > 0) ? &pf : NULL, &carry, &carry_hmx);
 +            }
 +            if (!staged_ok || m1_mode == 1) {
++                if (carry) {   // the direct gather writes the act area the carried HMX job may still read
++                    if (carry_hmx) { hmx_queue_pop(ctx->hmx_queue); carry_hmx = 0; }
++                    work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, carry, pending->n_tasks);
++                    carry = NULL;
++                }
 +                transfer_activation_chunk_gathered_threaded(
 +                    ctx, vtcm_f16_act, activation, (int) mr, (int) n_rows, k,
 +                    matrix_rows, cur_a, mapping_stride, ne11, act_nb1, act_nb2, cne1, n_hvx, k_valid);
@@ -2648,21 +2779,61 @@ index fb15310cf..898ec57cd 100644
          }
  
          for (int i = 0; i < n_chunk_cnt; ++i) {
-@@ -3621,6 +3940,13 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3597,7 +3987,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+             dequantize_tiled_weight_chunk_to_fp16_tiles(
+                 ctx, vtcm_weight_bufs[i % 2], curr_raw,
+                 n_cols, k, row_stride, weight_type,
+-                n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx
++                n_k_tiles, n_k_tiles_div, dequant_worker_fn, n_hvx, &carry, &carry_hmx
+             );
+ 
+             // Start weight DMA for the next chunk early
+@@ -3610,6 +4000,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+             }
+ 
+             // C: HMX Compute (Queue-based)
++            const bool last_of_call = (i + 1 == n_chunk_cnt) && (mr + m_chunk_n_rows >= (size_t) m_end);
++            if (pending && last_of_call && n_rows > 0) {
++                // x-elite port (M5): leave the job queued and hand the scatter to the next call's first dispatch
++                hmx_matmul_job_init(&pending->job, vtcm_output, vtcm_f16_act, (__fp16 *) vtcm_weight_bufs[i % 2], vtcm_scales, n_row_tiles, n_col_tiles, k / HTP_MM_HMX_TILE_N_ROWS);
++                hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &pending->job));
++                int chunks_per_hvx = hex_align_up(hmx_ceil_div((int) n_rows, n_hvx), 2);
++                pending->n_tasks = hmx_ceil_div((int) n_rows, chunks_per_hvx);
++                pending->scatter = (output_transfer_scattered_task_state_t) {
++                    .vtcm_src = vtcm_output, .dst = dst + nc, .n_tasks = (uint32_t) pending->n_tasks,
++                    .n_tot_chunks = (uint32_t) n_rows, .n_chunks_per_task = (uint32_t) chunks_per_hvx,
++                    .n_cols = (uint32_t) n_cols, .matrix_rows = matrix_rows, .cur_a = (uint32_t) cur_a,
++                    .mapping_stride = (uint32_t) mapping_stride, .dst_nb1 = dst_nb1, .dst_nb2 = dst_nb2,
++                    .start_row = (uint32_t) mr, .cne1 = (uint32_t) cne1,
++                };
++                memcpy(pending->layout_key, layout_key, sizeof(layout_key));
++                pending->hmx_pushed = 1;
++                pending->valid = 1;
++                continue;
++            }
+             hmx_matmul_job_init(&job, vtcm_output, vtcm_f16_act, (__fp16 *) vtcm_weight_bufs[i % 2], vtcm_scales, n_row_tiles, n_col_tiles, k / HTP_MM_HMX_TILE_N_ROWS);
+             hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job));
+             hmx_queue_pop(ctx->hmx_queue);
+@@ -3620,6 +4029,18 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+                 matrix_rows, cur_a, mapping_stride, dst_nb1, dst_nb2, cne1, n_hvx);
          }
      }
- 
++    if (carry) {   // nothing dispatched in this call (no chunks): finish the carried job here
++        if (carry_hmx) { hmx_queue_pop(ctx->hmx_queue); carry_hmx = 0; }
++        work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, carry, pending->n_tasks);
++        carry = NULL;
++    }
++
 +    if (act_cache && act_reusable) {
 +        act_cache->valid          = 1;
 +        act_cache->m_chunk_n_rows = m_chunk_n_rows;
 +        act_cache->n_chunk_n_cols = n_chunk_n_cols;
 +        act_cache->act            = vtcm_f16_act;
 +    }
-+
+ 
      return 0;
  }
- 
-@@ -3756,6 +4082,159 @@ int op_matmul(struct htp_ops_context * octx) {
+@@ -3756,6 +4177,159 @@ int op_matmul(struct htp_ops_context * octx) {
      return op_matmul_impl(octx);
  }
  
@@ -2786,7 +2957,7 @@ index fb15310cf..898ec57cd 100644
 +            work_queue_run(ctx->hvx_queue, transfer_activation_chunk_staged_worker_fn, &st, actual_hvx);
 +        }
 +        dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, w16[par], raw, n, k, row_stride, weight_type,
-+                                                    n_k_tiles, n_k_tiles_div, dequant_fn, n_hvx);
++                                                    n_k_tiles, n_k_tiles_div, dequant_fn, n_hvx, NULL, NULL);
 +        // next unit's DMAs (raw is free again; its stage rows go to the other parity only when a new m-chunk starts)
 +        struct unit nxt = cur; PIPE_ADVANCE(nxt);
 +        if (nxt.a < n_as) {
@@ -2822,7 +2993,7 @@ index fb15310cf..898ec57cd 100644
  static int hmx_mm_op_matmul_id(
      struct htp_ops_context * octx,
      struct htp_mm_context * mmctx
-@@ -3767,6 +4246,16 @@ static int hmx_mm_op_matmul_id(
+@@ -3767,6 +4341,16 @@ static int hmx_mm_op_matmul_id(
      const int n_ids = octx->src[2]->ne[0];
      const int n_as  = ne02;
  
@@ -2839,25 +3010,34 @@ index fb15310cf..898ec57cd 100644
      const bool mdev_split = (octx->ctx->mdev.count > 1) && htp_tensor_can_row_partition(dst, sizeof(float));
      if (octx->ctx->mdev.count > 1 && !mdev_split && octx->ctx->mdev.idx > 0) {
          return HTP_STATUS_OK;
-@@ -3779,6 +4268,7 @@ static int hmx_mm_op_matmul_id(
+@@ -3779,6 +4363,8 @@ static int hmx_mm_op_matmul_id(
      }
      const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
  
 +    struct hmx_mmid_plan_cache plan[4] = { { 0 } };   // x-elite port (P9): chunk plans per row-padding class
++    struct hmx_mmid_pending pending = { 0 };          // x-elite port (M5): HMX job + scatter carried across experts
      uint32_t target_dev = 0;
      for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
          const int32_t cne1 = matrix_row_counts[cur_a];
-@@ -3810,7 +4300,8 @@ static int hmx_mm_op_matmul_id(
+@@ -3810,12 +4396,16 @@ static int hmx_mm_op_matmul_id(
                                     (int) src0->nb[1], (int) src0->type,
                                     kparams->tile_size, kparams->aligned_tile_size,
                                     matrix_rows, cur_a, mmctx->mapping_stride,
 -                                   m_start, m_end, (int) octx->n_hvx);
 +                                   m_start, m_end, (int) octx->n_hvx, m1_mode == 3 ? 0 : m1_mode,
-+                                   NULL, (kparams->mmid_prep & 2) != 0, (kparams->mmid_prep & 4) ? plan : NULL);
++                                   NULL, (kparams->mmid_prep & 2) != 0, (kparams->mmid_prep & 4) ? plan : NULL,
++                                   (kparams->mmid_prep & 8) ? &pending : NULL);
          if (ret != 0) {
              FARF(ERROR, "HMX matmul failed for expert %u, error %d\n", cur_a, ret);
++            hmx_mmid_flush_pending(octx->ctx, &pending);
              return HTP_STATUS_NO_SUPPORT;
-@@ -3922,6 +4413,25 @@ static int hmx_mm_op_matmul_id_nx(
+         }
+     }
++    hmx_mmid_flush_pending(octx->ctx, &pending);
+ 
+     return HTP_STATUS_OK;
+ }
+@@ -3922,6 +4512,25 @@ static int hmx_mm_op_matmul_id_nx(
      const struct htp_tensor * restrict act  = octx->src[n_weights];
      const int n_as = src0->ne[2];
  
@@ -2883,15 +3063,16 @@ index fb15310cf..898ec57cd 100644
      bool mdev_split = (octx->ctx->mdev.count > 1);
      for (uint32_t p = 0; p < n_weights && mdev_split; ++p) {
          const struct htp_tensor * restrict dst = octx->dsts[p];
-@@ -3938,6 +4448,7 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3938,6 +4547,8 @@ static int hmx_mm_op_matmul_id_nx(
      }
      const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
  
 +    struct hmx_mmid_plan_cache plan[4] = { { 0 } };   // x-elite port (P9): chunk plans per row-padding class
++    struct hmx_mmid_pending pending = { 0 };          // x-elite port (M5): HMX job + scatter carried across experts
      uint32_t target_dev = 0;
      for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
          const int32_t cne1 = matrix_row_counts[cur_a];
-@@ -3959,6 +4470,7 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3959,6 +4570,7 @@ static int hmx_mm_op_matmul_id_nx(
          }
          if (m_start >= m_end) continue;
  
@@ -2899,19 +3080,27 @@ index fb15310cf..898ec57cd 100644
          for (uint32_t p = 0; p < n_weights; ++p) {
              const struct htp_tensor * restrict src_w = octx->src[p];
              const struct htp_tensor * restrict dst   = octx->dsts[p];
-@@ -3974,7 +4486,9 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3974,13 +4586,17 @@ static int hmx_mm_op_matmul_id_nx(
                                         (int) src_w->nb[1], (int) src_w->type,
                                         kparams->tile_size, kparams->aligned_tile_size,
                                         matrix_rows, cur_a, mmctx->mapping_stride,
 -                                       m_start, m_end, (int) octx->n_hvx);
 +                                       m_start, m_end, (int) octx->n_hvx, m1_mode == 3 ? 0 : m1_mode,
 +                                       (kparams->mmid_prep & 1) ? &act_cache : NULL, (kparams->mmid_prep & 2) != 0,
-+                                       (kparams->mmid_prep & 4) ? plan : NULL);
++                                       (kparams->mmid_prep & 4) ? plan : NULL, (kparams->mmid_prep & 8) ? &pending : NULL);
              if (ret != 0) {
                  FARF(ERROR, "HMX matmul ID NX failed for expert %u weight %u, error %d\n", cur_a, p, ret);
++                hmx_mmid_flush_pending(octx->ctx, &pending);
                  return HTP_STATUS_NO_SUPPORT;
+             }
+         }
+     }
++    hmx_mmid_flush_pending(octx->ctx, &pending);
+ 
+     return HTP_STATUS_OK;
+ }
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
-index 0c16fe7b8..f1fdddb08 100644
+index 0c16fe7b8..683e8c212 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
 @@ -61,13 +61,14 @@ enum htp_mm_kernel_type {
@@ -2926,7 +3115,7 @@ index 0c16fe7b8..f1fdddb08 100644
      uint8_t  n_act_hvx;          // Number of threads for activation preparation
      uint8_t  n_prefetch;         // Prefetch lookahead buffers/rows in VTCM
      uint8_t  n_weights;          // Number of weights for fused NX
-+    uint8_t  mmid_prep;          // x-elite port: MoE HMX prep bits (1 = reuse the staged act across the NX weights, 2 = weight DMA during the act convert, 4 = cache the chunk plan across experts)
++    uint8_t  mmid_prep;          // x-elite port: MoE HMX prep bits (1 = reuse the staged act across the NX weights, 2 = weight DMA during the act convert, 4 = cache the chunk plan across experts, 8 = carry the HMX job + scatter into the next expert's first dispatch)
  
      int32_t  m_chunk;            // Row chunk size (M chunk)
      int32_t  n_chunk;            // Col chunk size (N chunk)
