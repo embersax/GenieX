@@ -1986,7 +1986,7 @@ index ad457d1a6..19d1009d8 100644
  
      vtcm_release(ctx);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index fb15310cf..16a723d08 100644
+index fb15310cf..08c577f1a 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -248,6 +248,179 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
@@ -2370,13 +2370,13 @@ index fb15310cf..16a723d08 100644
 -
 -            const uint32_t ct_start = src0_start_row / 32;
 -            const uint32_t ct_end   = (src0_end_row + 31) / 32;
- 
+-
 -            uint32_t push_ct = ct_start;
 -            for (uint32_t d = 0; d < n_prefetch && push_ct < ct_end; d++, push_ct++) {
 -                dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr + d * tile_row_transfer_size_aligned, src0_row + push_ct * tile_row_stride),
 -                               aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
 -            }
--
+ 
 -            for (uint32_t ct = ct_start; ct < ct_end; ct++) {
 -                const uint8_t * w_tile = (void *) dma_queue_pop(dma_q).dst;
 -
@@ -2496,7 +2496,7 @@ index fb15310cf..16a723d08 100644
  
                      const size_t nc_next = nc + n_chunk_n_cols;
                      if (nc_next < n) {
-@@ -3435,6 +3616,144 @@ static void transfer_activation_chunk_gathered_threaded(
+@@ -3435,6 +3616,145 @@ static void transfer_activation_chunk_gathered_threaded(
      work_queue_run(ctx->hvx_queue, worker_fn, &state, actual_hvx);
  }
  
@@ -2557,6 +2557,7 @@ index fb15310cf..16a723d08 100644
 +
 +struct hmx_mmid_pending {
 +    int                                    valid;
++    int                                    sync_hmx;   // bisect knob (MMID_PREP bit 16): wait for the HMX job at once, defer only the scatter
 +    int                                    hmx_pushed;
 +    hmx_matmul_job_t                       job;
 +    output_transfer_scattered_task_state_t scatter;
@@ -2641,7 +2642,7 @@ index fb15310cf..16a723d08 100644
  static void transfer_output_chunk_scattered_threaded(
              struct htp_context *ctx,
              float *dst,
-@@ -3493,7 +3812,12 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3493,7 +3813,12 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                           int mapping_stride,
                                           int m_start,
                                           int m_end,
@@ -2655,7 +2656,7 @@ index fb15310cf..16a723d08 100644
      struct htp_thread_trace * tr = &ctx->trace[0];
      htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
  
-@@ -3532,13 +3856,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3532,13 +3857,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                                    &size_per_n, &size_per_m, &size_per_mn);
  
      const size_t overhead = htp_mm_hmx_get_2d_overhead(/*pipeline=*/false, /*is_matmul_id=*/true);
@@ -2687,7 +2688,7 @@ index fb15310cf..16a723d08 100644
      }
  
      const size_t weight_area_size = hex_align_up(n_chunk_n_cols * weight_row_stride, HTP_MM_HMX_TILE_SIZE);
-@@ -3553,6 +3889,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3553,6 +3890,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
      __fp16  *vtcm_output   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, output_area_size);
      void    *vtcm_scratch0 = vtcm_seq_alloc(&vtcm_ptr, scratch0_size);
      __fp16  *vtcm_scales   = (__fp16 *) vtcm_seq_alloc(&vtcm_ptr, 256);
@@ -2695,7 +2696,7 @@ index fb15310cf..16a723d08 100644
  
      vtcm_used = vtcm_ptr - (uint8_t *) ctx->vtcm_base;
      if (vtcm_used > vtcm_budget) {
-@@ -3562,6 +3899,33 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3562,6 +3900,33 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
  
      hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
  
@@ -2729,7 +2730,7 @@ index fb15310cf..16a723d08 100644
      htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
  
      hmx_matmul_job_t job;
-@@ -3573,16 +3937,42 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3573,16 +3938,42 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
          const size_t n_rows = hex_smin((size_t) m_end - mr, m_chunk_n_rows);
          const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
  
@@ -2779,7 +2780,7 @@ index fb15310cf..16a723d08 100644
          }
  
          for (int i = 0; i < n_chunk_cnt; ++i) {
-@@ -3597,7 +3987,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3597,7 +3988,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
              dequantize_tiled_weight_chunk_to_fp16_tiles(
                  ctx, vtcm_weight_bufs[i % 2], curr_raw,
                  n_cols, k, row_stride, weight_type,
@@ -2788,7 +2789,7 @@ index fb15310cf..16a723d08 100644
              );
  
              // Start weight DMA for the next chunk early
-@@ -3610,6 +4000,25 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3610,6 +4001,30 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
              }
  
              // C: HMX Compute (Queue-based)
@@ -2807,14 +2808,19 @@ index fb15310cf..16a723d08 100644
 +                    .start_row = (uint32_t) mr, .cne1 = (uint32_t) cne1,
 +                };
 +                memcpy(pending->layout_key, layout_key, sizeof(layout_key));
-+                pending->hmx_pushed = 1;
++                if (pending->sync_hmx) {
++                    hmx_queue_pop(ctx->hmx_queue);
++                    pending->hmx_pushed = 0;
++                } else {
++                    pending->hmx_pushed = 1;
++                }
 +                pending->valid = 1;
 +                continue;
 +            }
              hmx_matmul_job_init(&job, vtcm_output, vtcm_f16_act, (__fp16 *) vtcm_weight_bufs[i % 2], vtcm_scales, n_row_tiles, n_col_tiles, k / HTP_MM_HMX_TILE_N_ROWS);
              hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &job));
              hmx_queue_pop(ctx->hmx_queue);
-@@ -3620,6 +4029,18 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+@@ -3620,6 +4035,18 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
                  matrix_rows, cur_a, mapping_stride, dst_nb1, dst_nb2, cne1, n_hvx);
          }
      }
@@ -2833,7 +2839,7 @@ index fb15310cf..16a723d08 100644
  
      return 0;
  }
-@@ -3756,6 +4177,159 @@ int op_matmul(struct htp_ops_context * octx) {
+@@ -3756,6 +4183,159 @@ int op_matmul(struct htp_ops_context * octx) {
      return op_matmul_impl(octx);
  }
  
@@ -2993,7 +2999,7 @@ index fb15310cf..16a723d08 100644
  static int hmx_mm_op_matmul_id(
      struct htp_ops_context * octx,
      struct htp_mm_context * mmctx
-@@ -3767,6 +4341,16 @@ static int hmx_mm_op_matmul_id(
+@@ -3767,6 +4347,16 @@ static int hmx_mm_op_matmul_id(
      const int n_ids = octx->src[2]->ne[0];
      const int n_as  = ne02;
  
@@ -3010,16 +3016,17 @@ index fb15310cf..16a723d08 100644
      const bool mdev_split = (octx->ctx->mdev.count > 1) && htp_tensor_can_row_partition(dst, sizeof(float));
      if (octx->ctx->mdev.count > 1 && !mdev_split && octx->ctx->mdev.idx > 0) {
          return HTP_STATUS_OK;
-@@ -3779,6 +4363,8 @@ static int hmx_mm_op_matmul_id(
+@@ -3779,6 +4369,9 @@ static int hmx_mm_op_matmul_id(
      }
      const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
  
 +    struct hmx_mmid_plan_cache plan[4] = { { 0 } };   // x-elite port (P9): chunk plans per row-padding class
 +    struct hmx_mmid_pending pending = { 0 };          // x-elite port (M5): HMX job + scatter carried across experts
++    pending.sync_hmx = (kparams->mmid_prep & 16) != 0;
      uint32_t target_dev = 0;
      for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
          const int32_t cne1 = matrix_row_counts[cur_a];
-@@ -3810,12 +4396,16 @@ static int hmx_mm_op_matmul_id(
+@@ -3810,12 +4403,16 @@ static int hmx_mm_op_matmul_id(
                                     (int) src0->nb[1], (int) src0->type,
                                     kparams->tile_size, kparams->aligned_tile_size,
                                     matrix_rows, cur_a, mmctx->mapping_stride,
@@ -3037,7 +3044,7 @@ index fb15310cf..16a723d08 100644
  
      return HTP_STATUS_OK;
  }
-@@ -3922,6 +4512,25 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3922,6 +4519,25 @@ static int hmx_mm_op_matmul_id_nx(
      const struct htp_tensor * restrict act  = octx->src[n_weights];
      const int n_as = src0->ne[2];
  
@@ -3063,16 +3070,17 @@ index fb15310cf..16a723d08 100644
      bool mdev_split = (octx->ctx->mdev.count > 1);
      for (uint32_t p = 0; p < n_weights && mdev_split; ++p) {
          const struct htp_tensor * restrict dst = octx->dsts[p];
-@@ -3938,6 +4547,8 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3938,6 +4554,9 @@ static int hmx_mm_op_matmul_id_nx(
      }
      const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
  
 +    struct hmx_mmid_plan_cache plan[4] = { { 0 } };   // x-elite port (P9): chunk plans per row-padding class
 +    struct hmx_mmid_pending pending = { 0 };          // x-elite port (M5): HMX job + scatter carried across experts
++    pending.sync_hmx = (kparams->mmid_prep & 16) != 0;
      uint32_t target_dev = 0;
      for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
          const int32_t cne1 = matrix_row_counts[cur_a];
-@@ -3959,6 +4570,7 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3959,6 +4578,7 @@ static int hmx_mm_op_matmul_id_nx(
          }
          if (m_start >= m_end) continue;
  
@@ -3080,7 +3088,7 @@ index fb15310cf..16a723d08 100644
          for (uint32_t p = 0; p < n_weights; ++p) {
              const struct htp_tensor * restrict src_w = octx->src[p];
              const struct htp_tensor * restrict dst   = octx->dsts[p];
-@@ -3974,13 +4586,17 @@ static int hmx_mm_op_matmul_id_nx(
+@@ -3974,13 +4594,17 @@ static int hmx_mm_op_matmul_id_nx(
                                         (int) src_w->nb[1], (int) src_w->type,
                                         kparams->tile_size, kparams->aligned_tile_size,
                                         matrix_rows, cur_a, mmctx->mapping_stride,
