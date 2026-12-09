@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index c38d0005c..8bf1725b2 100644
+index c38d000..8bf1725 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -137,6 +137,16 @@ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
@@ -557,7 +557,7 @@ index c38d0005c..8bf1725b2 100644
      opt_ar_scatter    = str_ar_scatter    ? atoi(str_ar_scatter)          : opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
-index 4e9e54415..569bf6498 100644
+index 4e9e544..569bf64 100644
 --- a/ggml/src/ggml-hexagon/htp-common.h
 +++ b/ggml/src/ggml-hexagon/htp-common.h
 @@ -25,6 +25,16 @@ extern int    opt_fa_select;
@@ -578,7 +578,7 @@ index 4e9e54415..569bf6498 100644
  extern int    opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
-index eb0862669..087cc5dd2 100644
+index eb08626..087cc5d 100644
 --- a/ggml/src/ggml-hexagon/htp-fusion.cpp
 +++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
 @@ -382,13 +382,19 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
@@ -603,7 +603,7 @@ index eb0862669..087cc5dd2 100644
      if (htp_tensors_overlap(dst, prev.src0()) || htp_tensors_overlap(dst, prev.src1())) return false;
  
 diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
-index 2fbd419ac..386855fa1 100644
+index 2fbd419..386855f 100644
 --- a/ggml/src/ggml-hexagon/htp-kparams.cpp
 +++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
 @@ -567,6 +567,7 @@ static bool htp_kparams_solve_gated_delta_net(
@@ -755,7 +755,7 @@ index 2fbd419ac..386855fa1 100644
      const size_t   vtcm_budget   = htp_session_vtcm_size(sess) > 0 ? htp_session_vtcm_size(sess) : (8 * 1024 * 1024);
  
 diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
-index d2e3df2cf..419696a03 100644
+index d2e3df2..419696a 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.cpp
 +++ b/ggml/src/ggml-hexagon/htp-repack.cpp
 @@ -48,6 +48,31 @@ static inline void transpose_tile_to_nibbles(uint8_t tile_quants[32][32], const
@@ -834,7 +834,7 @@ index d2e3df2cf..419696a03 100644
              for (int row = 0; row < 32; row++) {
                  const int64_t r = ct * 32 + row;
 diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
-index 0280f99a4..109f4cb37 100644
+index 0280f99..109f4cb 100644
 --- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
 @@ -8,6 +8,7 @@
@@ -1425,7 +1425,7 @@ index 0280f99a4..109f4cb37 100644
  
      if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {
 diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
-index aff1eb645..97529f235 100644
+index aff1eb6..97529f2 100644
 --- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
 @@ -13,6 +13,14 @@
@@ -1469,7 +1469,7 @@ index aff1eb645..97529f235 100644
      VTCM_LAYOUT_ALLOC(off, off_state, L->bytes_per_hvx * n_hvx);
      L->total_bytes = off;
 diff --git a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
-index 590167492..57e3c5154 100644
+index 5901674..57e3c51 100644
 --- a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
 +++ b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
 @@ -110,21 +110,20 @@ static void dequantize_tiled_weight_to_fp16_task_q4_0(
@@ -1559,7 +1559,7 @@ index 590167492..57e3c5154 100644
              __fp16 *restrict vtcm_dst,
              const float *restrict src,
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
-index 721fa2162..aad6af68a 100644
+index 721fa21..aad6af6 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
 @@ -83,6 +83,7 @@ struct htp_context {
@@ -1581,7 +1581,7 @@ index 721fa2162..aad6af68a 100644
  
      // Persistent DDR scratchpad for MUL_MAT_ID mappings
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
-index 7c4b97307..b7f40a729 100644
+index 7c4b973..b7f40a7 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
 @@ -11,6 +11,16 @@ enum htp_status {
@@ -1602,10 +1602,53 @@ index 7c4b97307..b7f40a729 100644
  
  // First set of values must match the ggml_type.
 diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
-index 01c671679..082a3fbd2 100644
+index 01c6716..f019e1e 100644
 --- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
 +++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
-@@ -510,6 +510,55 @@ static inline HVX_VectorPair accum_4bit_32x2(
+@@ -183,6 +183,18 @@ static inline void quantize_block_f32_q8_0_tiled(float * restrict x, uint8_t * r
+     HVX_VectorPair vp01 = Q6_W_vshuff_VVR(vd01_hf, vd01_hf, -64);
+     HVX_VectorPair vp23 = Q6_W_vshuff_VVR(vd23_hf, vd23_hf, -64);
+ 
++    // q4asum (x-elite port): -8 * sum of the 32 int8 of each block, as int32, replicated in words 16..31 of that block's
++    // scale vector (bytes 64..127). Halfwords 0..31 (bytes 0..63) keep the fp16 d as before; the stock layout held
++    // redundant copies of d in bytes 64..127. The q4_0 dot seeds its accumulator with this word, readers that consume the
++    // whole vector take hvx_vec_act_scale_dup() (bit-identical to the stock vector). |sum| <= 32 * 127, 8x fits int32.
++    const HVX_Vector v_ones = Q6_Vb_vsplat_R(1);
++    HVX_Vector v_sums = Q6_Vw_vrmpy_VbVb(vx_i8, v_ones);                 // word w: sum of bytes 4w..4w+3
++    v_sums = Q6_Vw_vadd_VwVw(v_sums, Q6_V_vror_VR(v_sums, 4));
++    v_sums = Q6_Vw_vadd_VwVw(v_sums, Q6_V_vror_VR(v_sums, 8));
++    v_sums = Q6_Vw_vadd_VwVw(v_sums, Q6_V_vror_VR(v_sums, 16));          // word 8b: sum of block b (32 k)
++    const HVX_Vector v_neg8sums = Q6_Vw_vsub_VwVw(Q6_V_vzero(), Q6_Vw_vasl_VwR(v_sums, 3));
++    const HVX_VectorPred q_lo64 = Q6_Q_vsetq_R(64);
++
+     static const uint8_t __attribute__((aligned(128))) repl[128] = {
+         0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+         0x10, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x04, 0x08, 0x08, 0x08, 0x08, 0x04, 0x04, 0x04, 0x04,
+@@ -208,6 +220,8 @@ static inline void quantize_block_f32_q8_0_tiled(float * restrict x, uint8_t * r
+         } else {
+             r_scale = Q6_V_hi_W(vp23);
+         }
++        // q4asum: words 16..31 <- -8 * sum of block b (word 8b of v_neg8sums, replicated by the same vdelta control)
++        r_scale = Q6_V_vmux_QVV(q_lo64, r_scale, Q6_V_vdelta_VV(Q6_V_vror_VR(v_neg8sums, b * 32), v_repl_ctrl));
+ 
+         HVX_Vector r0 = Q6_V_vdelta_VV(v_act, v_repl_ctrl);
+         HVX_Vector r1 = Q6_V_vdelta_VV(Q6_V_vror_VR(v_act, 4),  v_repl_ctrl);
+@@ -357,6 +371,14 @@ static inline HVX_VectorPair hvx_vec_mul_f16_f16_to_f32_pair(HVX_Vector v1, HVX_
+ #endif
+ }
+ 
++// q4asum: the q8_0 tiled activation scale vector carries the fp16 d in halfwords 0..31 and the -8 * sum(act) correction
++// of the q4_0 dot in words 16..31 (see quantize_block_f32_q8_0_tiled). Readers that consume all 64 halfwords (the
++// q6_k / q3_k scale leaf, the f16 -> f32 shuffles of the q1_0 / q2_0 / mxfp4 dots) take this duplicate of the low half,
++// which is the stock vector bit for bit (stock replicated d into both halves).
++static inline HVX_Vector hvx_vec_act_scale_dup(HVX_Vector v) {
++    return Q6_V_lo_W(Q6_W_vshuff_VVR(v, v, -64));
++}
++
+ static inline HVX_Vector unpack_and_interleave_4bit(HVX_Vector v_a, HVX_Vector v_b, HVX_Vector mask_h4) {
+     HVX_Vector v_W0 = Q6_V_vand_VV(v_a, mask_h4);
+     HVX_Vector v_W1 = Q6_Vub_vlsr_VubR(v_a, 4);
+@@ -510,6 +532,59 @@ static inline HVX_VectorPair accum_4bit_32x2(
      return Q6_W_vcombine_VV(v_sum1, v_sum0);
  }
  
@@ -1613,21 +1656,24 @@ index 01c671679..082a3fbd2 100644
 +// x-elite port B3: q4_0 tiles use the row-major nibble layout (see repack_q4_0_tiled): vector i, byte[4*row + j] holds
 +// k = 8i+j in the low nibble and k = 8i+4+j in the high nibble, so W0 / W1 for vrmpy are a mask and a shift away
 +// (no permute-unit ops). The integer dot over the 32-k tile is unchanged, so results are bit-identical to the old path.
++// q4asum: sum((q - 8) * a) = sum(q * a) - 8 * sum(a) in exact int32 arithmetic. The unsigned nibbles go straight into
++// vrmpy (ub x b) and the -8 * sum(a) word of the activation block (same value in every lane, see the quantizer) seeds
++// the accumulator: the two vsub(-8) per weight vector disappear and the int32 dot is the stock value bit for bit.
 +static inline HVX_Vector accum_q4v2_32x1(
 +    const HVX_Vector * restrict vptr,
 +    const HVX_Vector * restrict v_act,
-+    HVX_Vector i8
++    HVX_Vector v_corr
 +) {
-+    HVX_Vector v_sum0 = Q6_V_vzero();
++    HVX_Vector v_sum0 = v_corr;
 +    HVX_Vector v_sum1 = Q6_V_vzero();
 +    HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 +
 +    #pragma unroll
 +    for (int i = 0; i < 4; i++) {
-+        HVX_Vector v_W0 = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(vptr[i], mask_h4), i8);
-+        HVX_Vector v_W1 = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(vptr[i], 4), i8);
-+        v_sum0 = Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_W0, v_act[i * 2 + 0]);
-+        v_sum1 = Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_W1, v_act[i * 2 + 1]);
++        HVX_Vector v_W0 = Q6_V_vand_VV(vptr[i], mask_h4);
++        HVX_Vector v_W1 = Q6_Vub_vlsr_VubR(vptr[i], 4);
++        v_sum0 = Q6_Vw_vrmpyacc_VwVubVb(v_sum0, v_W0, v_act[i * 2 + 0]);
++        v_sum1 = Q6_Vw_vrmpyacc_VwVubVb(v_sum1, v_W1, v_act[i * 2 + 1]);
 +    }
 +
 +    return Q6_Vw_vadd_VwVw(v_sum0, v_sum1);
@@ -1637,22 +1683,23 @@ index 01c671679..082a3fbd2 100644
 +    const HVX_Vector * restrict vptr,
 +    const HVX_Vector * restrict v_act0,
 +    const HVX_Vector * restrict v_act1,
-+    HVX_Vector i8
++    HVX_Vector v_corr0,
++    HVX_Vector v_corr1
 +) {
-+    HVX_Vector v_sum0 = Q6_V_vzero();
-+    HVX_Vector v_sum1 = Q6_V_vzero();
++    HVX_Vector v_sum0 = v_corr0;   // q4asum: -8 * sum(act0), see accum_q4v2_32x1
++    HVX_Vector v_sum1 = v_corr1;   // q4asum: -8 * sum(act1)
 +    HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
 +
 +    #pragma unroll
 +    for (int i = 0; i < 4; i++) {
-+        HVX_Vector v_W0 = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(vptr[i], mask_h4), i8);
-+        HVX_Vector v_W1 = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(vptr[i], 4), i8);
++        HVX_Vector v_W0 = Q6_V_vand_VV(vptr[i], mask_h4);
++        HVX_Vector v_W1 = Q6_Vub_vlsr_VubR(vptr[i], 4);
 +
-+        v_sum0 = Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_W0, v_act0[i * 2 + 0]);
-+        v_sum0 = Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_W1, v_act0[i * 2 + 1]);
++        v_sum0 = Q6_Vw_vrmpyacc_VwVubVb(v_sum0, v_W0, v_act0[i * 2 + 0]);
++        v_sum0 = Q6_Vw_vrmpyacc_VwVubVb(v_sum0, v_W1, v_act0[i * 2 + 1]);
 +
-+        v_sum1 = Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_W0, v_act1[i * 2 + 0]);
-+        v_sum1 = Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_W1, v_act1[i * 2 + 1]);
++        v_sum1 = Q6_Vw_vrmpyacc_VwVubVb(v_sum1, v_W0, v_act1[i * 2 + 0]);
++        v_sum1 = Q6_Vw_vrmpyacc_VwVubVb(v_sum1, v_W1, v_act1[i * 2 + 1]);
 +    }
 +
 +    return Q6_W_vcombine_VV(v_sum1, v_sum0);
@@ -1661,26 +1708,137 @@ index 01c671679..082a3fbd2 100644
  static inline HVX_VectorPair accum_4bit_32x2_lut(
      const HVX_Vector * restrict vptr,
      const HVX_Vector * restrict v_act0,
-@@ -1013,7 +1062,7 @@ static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const
+@@ -700,7 +775,7 @@ static inline void accum_q6_k_32x2(
+ 
+ // scale the two half sums with the per-row tile scales (v_scale_w = vptr[6]) and the activation scale
+ static inline HVX_Vector scale_q6_k_32x1(HVX_VectorPair v_sums, HVX_Vector v_scale_w, HVX_Vector v_scale_a) {
+-    HVX_VectorPair v_scale = hvx_vec_mul_f16_f16_to_f32_pair(v_scale_w, v_scale_a);
++    HVX_VectorPair v_scale = hvx_vec_mul_f16_f16_to_f32_pair(v_scale_w, hvx_vec_act_scale_dup(v_scale_a));   // q4asum
+     HVX_Vector v_lo = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_lo_W(v_sums)), Q6_V_lo_W(v_scale));
+     HVX_Vector v_hi = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(Q6_V_hi_W(v_sums)), Q6_V_hi_W(v_scale));
+     return hvx_vec_add_f32_f32(v_lo, v_hi);
+@@ -935,7 +1010,7 @@ static void tiled_vec_dot_q1_0_32x1(const uint32_t n, float * restrict s, const
+         for (int quarter = 0; quarter < 4; quarter++) {
+             const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + (4 * kt + quarter) * HTP_MM_ACT_TILE_SIZE_Q8_0);
+             HVX_Vector v_sum_sf = Q6_Vsf_equals_Vw(accum_q1_0_32x1(vptr[quarter], v_act, v_neg_one, v_pos_one));
+-            HVX_Vector v_da_sf  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(v_act[8]));
++            HVX_Vector v_da_sf  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(hvx_vec_act_scale_dup(v_act[8])));
+             HVX_Vector v_q_qf   = Q6_Vqf32_vmpy_VsfVsf(v_sum_sf, v_da_sf);
+             v_tile_qf = (quarter == 0) ? v_q_qf : Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf, v_q_qf);
+         }
+@@ -975,8 +1050,8 @@ static void tiled_vec_dot_q1_0_32x2(const uint32_t n, float * restrict s0, float
+             HVX_VectorPair v_sums = accum_q1_0_32x2(vptr[quarter], v_act0, v_act1, v_neg_one, v_pos_one);
+             HVX_Vector v_sum_sf_c0 = Q6_Vsf_equals_Vw(Q6_V_lo_W(v_sums));
+             HVX_Vector v_sum_sf_c1 = Q6_Vsf_equals_Vw(Q6_V_hi_W(v_sums));
+-            HVX_Vector v_da_sf_c0  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(v_act0[8]));
+-            HVX_Vector v_da_sf_c1  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(v_act1[8]));
++            HVX_Vector v_da_sf_c0  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(hvx_vec_act_scale_dup(v_act0[8])));
++            HVX_Vector v_da_sf_c1  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(hvx_vec_act_scale_dup(v_act1[8])));
+ 
+             v_tile_qf_c0 = Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf_c0, Q6_Vqf32_vmpy_VsfVsf(v_sum_sf_c0, v_da_sf_c0));
+             v_tile_qf_c1 = Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf_c1, Q6_Vqf32_vmpy_VsfVsf(v_sum_sf_c1, v_da_sf_c1));
+@@ -1006,18 +1081,21 @@ static void tiled_vec_dot_q4_0_32x1(const uint32_t n, float * restrict s, const
+     const uint8_t * restrict y_q = vy;
+ 
+     HVX_Vector v_sum_float = Q6_V_vzero();
+-    HVX_Vector i8 = Q6_Vb_vsplat_R(8);
++    const HVX_VectorPred q_lo64 = Q6_Q_vsetq_R(64);   // q4asum: selects bytes 0..63
+ 
+     uint32_t n_k_tiles = n / 32;
+     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
          const HVX_Vector * restrict vptr = (const HVX_Vector *) (tile_ptr + kt * 640);
          const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + kt * 1152);
  
 -        HVX_Vector v_sum = accum_4bit_32x1(vptr, v_act, i8);
-+        HVX_Vector v_sum = accum_q4v2_32x1(vptr, v_act, i8);
-         HVX_Vector v_sum_sf = Q6_Vsf_equals_Vw(v_sum);
- 
+-        HVX_Vector v_sum_sf = Q6_Vsf_equals_Vw(v_sum);
+-
          HVX_Vector v_scale_w = vptr[4];
-@@ -1046,7 +1095,7 @@ static void tiled_vec_dot_q4_0_32x2(const uint32_t n, float * restrict s0, float
+         HVX_Vector v_scale_a = v_act[8];
++        // q4asum: words 16..31 of the activation scale vector hold -8 * sum(act); spread them over all 32 words
++        HVX_Vector v_corr = Q6_V_vmux_QVV(q_lo64, Q6_V_vror_VR(v_scale_a, 64), v_scale_a);
++
++        HVX_Vector v_sum = accum_q4v2_32x1(vptr, v_act, v_corr);
++        HVX_Vector v_sum_sf = Q6_Vsf_equals_Vw(v_sum);
++
+         HVX_Vector v_scale_comb = hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_scale_a);
+         HVX_Vector v_sum_scaled = hvx_vec_mul_f32_f32(v_sum_sf, v_scale_comb);
+ 
+@@ -1038,7 +1116,7 @@ static void tiled_vec_dot_q4_0_32x2(const uint32_t n, float * restrict s0, float
+ 
+     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
+     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
+-    HVX_Vector i8 = Q6_Vb_vsplat_R(8);
++    const HVX_VectorPred q_lo64 = Q6_Q_vsetq_R(64);   // q4asum: selects bytes 0..63
+ 
+     uint32_t n_k_tiles = n / 32;
+     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
+@@ -1046,16 +1124,20 @@ static void tiled_vec_dot_q4_0_32x2(const uint32_t n, float * restrict s0, float
          const HVX_Vector * restrict v_act0 = (const HVX_Vector *) (y0_q + kt * 1152);
          const HVX_Vector * restrict v_act1 = (const HVX_Vector *) (y1_q + kt * 1152);
  
 -        HVX_VectorPair v_sums = accum_4bit_32x2(vptr, v_act0, v_act1, i8);
-+        HVX_VectorPair v_sums = accum_q4v2_32x2(vptr, v_act0, v_act1, i8);
++        HVX_Vector v_scale_w = vptr[4];
++        HVX_Vector v_scale_a_c0 = v_act0[8];
++        HVX_Vector v_scale_a_c1 = v_act1[8];
++        // q4asum: -8 * sum(act) of each activation row, spread over all 32 words (see tiled_vec_dot_q4_0_32x1)
++        HVX_Vector v_corr_c0 = Q6_V_vmux_QVV(q_lo64, Q6_V_vror_VR(v_scale_a_c0, 64), v_scale_a_c0);
++        HVX_Vector v_corr_c1 = Q6_V_vmux_QVV(q_lo64, Q6_V_vror_VR(v_scale_a_c1, 64), v_scale_a_c1);
++
++        HVX_VectorPair v_sums = accum_q4v2_32x2(vptr, v_act0, v_act1, v_corr_c0, v_corr_c1);
          HVX_Vector v_sum_c0 = Q6_V_lo_W(v_sums);
          HVX_Vector v_sum_c1 = Q6_V_hi_W(v_sums);
  
+         HVX_Vector v_sum_sf_c0 = Q6_Vsf_equals_Vw(v_sum_c0);
+         HVX_Vector v_sum_sf_c1 = Q6_Vsf_equals_Vw(v_sum_c1);
+ 
+-        HVX_Vector v_scale_w = vptr[4];
+-        HVX_Vector v_scale_a_c0 = v_act0[8];
+-        HVX_Vector v_scale_a_c1 = v_act1[8];
+ 
+         HVX_Vector v_scale_comb_c0 = hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_scale_a_c0);
+         HVX_Vector v_scale_comb_c1 = hvx_vec_mul_f16_f16_to_f32_lower32(v_scale_w, v_scale_a_c1);
+@@ -1557,7 +1639,7 @@ static void tiled_vec_dot_q2_0_32x1(const uint32_t n, float * restrict s, const
+             const HVX_Vector * restrict v_act = (const HVX_Vector *) (y_q + (2 * kt + half) * HTP_MM_ACT_TILE_SIZE_Q8_1);
+ 
+             HVX_Vector v_sum_sf = Q6_Vsf_equals_Vw(accum_q2_0_32x1(vptr + 2 * half, v_act));
+-            HVX_Vector v_da_sf  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(v_act[8]));
++            HVX_Vector v_da_sf  = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(hvx_vec_act_scale_dup(v_act[8])));
+             HVX_Vector v_sa_qf  = Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_act[9], v_one_f16));
+             HVX_Vector v_h_qf   = Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(v_sum_sf, v_da_sf), v_sa_qf);
+             v_tile_qf = (half == 0) ? v_h_qf : Q6_Vqf32_vadd_Vqf32Vqf32(v_tile_qf, v_h_qf);
+@@ -1597,8 +1679,8 @@ static void tiled_vec_dot_q2_0_32x2(const uint32_t n, float * restrict s0, float
+             HVX_Vector v_sum_c0, v_sum_c1;
+             accum_q2_0_32x2(vptr + 2 * half, v_act0, v_act1, &v_sum_c0, &v_sum_c1);
+ 
+-            HVX_Vector v_da_sf_c0 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(v_act0[8]));
+-            HVX_Vector v_da_sf_c1 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(v_act1[8]));
++            HVX_Vector v_da_sf_c0 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(hvx_vec_act_scale_dup(v_act0[8])));
++            HVX_Vector v_da_sf_c1 = Q6_V_lo_W(hvx_vec_f16_to_f32_shuff(hvx_vec_act_scale_dup(v_act1[8])));
+             HVX_Vector v_sa_qf_c0 = Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_act0[9], v_one_f16));
+             HVX_Vector v_sa_qf_c1 = Q6_V_lo_W(Q6_Wqf32_vmpy_VhfVhf(v_act1[9], v_one_f16));
+ 
+@@ -1729,7 +1811,7 @@ static void tiled_vec_dot_mxfp4_32x1(const uint32_t n, float * restrict s, const
+         r0_d = Q6_V_vand_VV(r0_d, e8m0_mask);
+         HVX_Vector v_scale_w_f32 = Q6_Vw_vasl_VwR(r0_d, 23);
+ 
+-        HVX_Vector v_scale_a_f16 = v_act[8];
++        HVX_Vector v_scale_a_f16 = hvx_vec_act_scale_dup(v_act[8]);   // q4asum
+         HVX_VectorPair p_scale_a_f32 = hvx_vec_f16_to_f32_shuff(v_scale_a_f16);
+         HVX_Vector v_scale_a = Q6_V_lo_W(p_scale_a_f32);
+ 
+@@ -1778,8 +1860,8 @@ static void tiled_vec_dot_mxfp4_32x2(const uint32_t n, float * restrict s0, floa
+         r0_d = Q6_V_vand_VV(r0_d, e8m0_mask);
+         HVX_Vector v_scale_w_f32 = Q6_Vw_vasl_VwR(r0_d, 23);
+ 
+-        HVX_Vector v_scale_a_c0_f16 = v_act0[8];
+-        HVX_Vector v_scale_a_c1_f16 = v_act1[8];
++        HVX_Vector v_scale_a_c0_f16 = hvx_vec_act_scale_dup(v_act0[8]);   // q4asum
++        HVX_Vector v_scale_a_c1_f16 = hvx_vec_act_scale_dup(v_act1[8]);   // q4asum
+ 
+         HVX_VectorPair p_scale_a_c0_f32 = hvx_vec_f16_to_f32_shuff(v_scale_a_c0_f16);
+         HVX_VectorPair p_scale_a_c1_f32 = hvx_vec_f16_to_f32_shuff(v_scale_a_c1_f16);
 diff --git a/ggml/src/ggml-hexagon/htp/hvx-quant.h b/ggml/src/ggml-hexagon/htp/hvx-quant.h
-index b0ca6ecf6..cd62dddaa 100644
+index b0ca6ec..cd62ddd 100644
 --- a/ggml/src/ggml-hexagon/htp/hvx-quant.h
 +++ b/ggml/src/ggml-hexagon/htp/hvx-quant.h
 @@ -519,12 +519,13 @@ static inline void hvx_dequantize_row_tiled_q4_0_f32(float * dst_spad, const uin
@@ -1700,7 +1858,7 @@ index b0ca6ecf6..cd62dddaa 100644
  
          const HVX_Vector scales = hvx_vmem(tile + 512);
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index ad457d1a6..19d1009d8 100644
+index ad457d1..19d1009 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
 @@ -16,6 +16,8 @@
@@ -1986,7 +2144,7 @@ index ad457d1a6..19d1009d8 100644
  
      vtcm_release(ctx);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index fb15310cf..898ec57cd 100644
+index fb15310..898ec57 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -248,6 +248,179 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
@@ -2911,7 +3069,7 @@ index fb15310cf..898ec57cd 100644
                  FARF(ERROR, "HMX matmul ID NX failed for expert %u weight %u, error %d\n", cur_a, p, ret);
                  return HTP_STATUS_NO_SUPPORT;
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
-index 0c16fe7b8..f1fdddb08 100644
+index 0c16fe7..f1fdddb 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
 @@ -61,13 +61,14 @@ enum htp_mm_kernel_type {
@@ -2932,7 +3090,7 @@ index 0c16fe7b8..f1fdddb08 100644
      int32_t  n_chunk;            // Col chunk size (N chunk)
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
 new file mode 100644
-index 000000000..e7dca554b
+index 0000000..e7dca55
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
 @@ -0,0 +1,21 @@
@@ -2959,7 +3117,7 @@ index 000000000..e7dca554b
 +SOFTWARE.
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
 new file mode 100644
-index 000000000..fdb8b3f22
+index 0000000..fdb8b3f
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
 @@ -0,0 +1,106 @@
@@ -3071,7 +3229,7 @@ index 000000000..fdb8b3f22
 +}
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
 new file mode 100644
-index 000000000..e23421e56
+index 0000000..e23421e
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
 @@ -0,0 +1,27 @@
@@ -3103,7 +3261,7 @@ index 000000000..e23421e56
 +
 +#endif
 diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.c b/ggml/src/ggml-hexagon/htp/ssm-conv.c
-index d75304fef..7fed2156d 100644
+index d75304f..7fed215 100644
 --- a/ggml/src/ggml-hexagon/htp/ssm-conv.c
 +++ b/ggml/src/ggml-hexagon/htp/ssm-conv.c
 @@ -20,6 +20,8 @@
@@ -3413,7 +3571,7 @@ index d75304fef..7fed2156d 100644
  
      switch (dst->type) {
 diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.h b/ggml/src/ggml-hexagon/htp/ssm-conv.h
-index 7c3f3041f..71c814eac 100644
+index 7c3f304..71c814e 100644
 --- a/ggml/src/ggml-hexagon/htp/ssm-conv.h
 +++ b/ggml/src/ggml-hexagon/htp/ssm-conv.h
 @@ -8,6 +8,31 @@
@@ -3449,7 +3607,7 @@ index 7c3f3041f..71c814eac 100644
      uint32_t n_hvx;
      uint32_t d_conv;
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 6ec3cff44..ad65e70d7 100644
+index 6ec3cff..ad65e70 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -388,6 +388,13 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
@@ -3467,7 +3625,7 @@ index 6ec3cff44..ad65e70d7 100644
  
      ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index c0ee6fa03..ad248e9b7 100644
+index c0ee6fa..ad248e9 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -398,6 +398,13 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
