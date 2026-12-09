@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index c38d0005c..511bbe02e 100644
+index c38d000..511bbe0 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -137,6 +137,17 @@ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
@@ -560,7 +560,7 @@ index c38d0005c..511bbe02e 100644
      opt_ar_scatter    = str_ar_scatter    ? atoi(str_ar_scatter)          : opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
-index 4e9e54415..3ce59f3bf 100644
+index 4e9e544..3ce59f3 100644
 --- a/ggml/src/ggml-hexagon/htp-common.h
 +++ b/ggml/src/ggml-hexagon/htp-common.h
 @@ -25,6 +25,17 @@ extern int    opt_fa_select;
@@ -582,7 +582,7 @@ index 4e9e54415..3ce59f3bf 100644
  extern int    opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
-index eb0862669..d9c523cb8 100644
+index eb08626..d9c523c 100644
 --- a/ggml/src/ggml-hexagon/htp-fusion.cpp
 +++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
 @@ -1,4 +1,5 @@
@@ -766,7 +766,7 @@ index eb0862669..d9c523cb8 100644
              return htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU) && fuse_ssm_conv_silu(sess, prev, cur);
          case HTP_OP_GET_ROWS:
 diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
-index e4f711c87..f500536c9 100644
+index e4f711c..f500536 100644
 --- a/ggml/src/ggml-hexagon/htp-fusion.h
 +++ b/ggml/src/ggml-hexagon/htp-fusion.h
 @@ -17,6 +17,7 @@ enum htp_fusion_flags {
@@ -778,7 +778,7 @@ index e4f711c87..f500536c9 100644
  
  static inline bool htp_fusion_enabled(int flag) {
 diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
-index 2fbd419ac..386855fa1 100644
+index 2fbd419..386855f 100644
 --- a/ggml/src/ggml-hexagon/htp-kparams.cpp
 +++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
 @@ -567,6 +567,7 @@ static bool htp_kparams_solve_gated_delta_net(
@@ -930,7 +930,7 @@ index 2fbd419ac..386855fa1 100644
      const size_t   vtcm_budget   = htp_session_vtcm_size(sess) > 0 ? htp_session_vtcm_size(sess) : (8 * 1024 * 1024);
  
 diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
-index 8dffedc4b..33fd66e3d 100644
+index 8dffedc..33fd66e 100644
 --- a/ggml/src/ggml-hexagon/htp-opnode.cpp
 +++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
 @@ -18,6 +18,7 @@
@@ -950,7 +950,7 @@ index 8dffedc4b..33fd66e3d 100644
          case HTP_OP_SUB:
          case HTP_OP_MUL:
 diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
-index d2e3df2cf..419696a03 100644
+index d2e3df2..419696a 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.cpp
 +++ b/ggml/src/ggml-hexagon/htp-repack.cpp
 @@ -48,6 +48,31 @@ static inline void transpose_tile_to_nibbles(uint8_t tile_quants[32][32], const
@@ -1029,7 +1029,7 @@ index d2e3df2cf..419696a03 100644
              for (int row = 0; row < 32; row++) {
                  const int64_t r = ct * 32 + row;
 diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
-index cf7c2f297..405b924eb 100644
+index cf7c2f2..405b924 100644
 --- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
 +++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
 @@ -36,6 +36,7 @@ add_library(${HTP_LIB} SHARED
@@ -1041,7 +1041,7 @@ index cf7c2f297..405b924eb 100644
      top-k-mask-ops.c
      fill-ops.c
 diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
-index 0280f99a4..109f4cb37 100644
+index 0280f99..109f4cb 100644
 --- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
 @@ -8,6 +8,7 @@
@@ -1632,7 +1632,7 @@ index 0280f99a4..109f4cb37 100644
  
      if (gctx.layout.total_bytes > octx->ctx->vtcm_size) {
 diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
-index aff1eb645..97529f235 100644
+index aff1eb6..97529f2 100644
 --- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.h
 @@ -13,6 +13,14 @@
@@ -1676,7 +1676,7 @@ index aff1eb645..97529f235 100644
      VTCM_LAYOUT_ALLOC(off, off_state, L->bytes_per_hvx * n_hvx);
      L->total_bytes = off;
 diff --git a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
-index 590167492..57e3c5154 100644
+index 5901674..57e3c51 100644
 --- a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
 +++ b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
 @@ -110,21 +110,20 @@ static void dequantize_tiled_weight_to_fp16_task_q4_0(
@@ -1766,7 +1766,7 @@ index 590167492..57e3c5154 100644
              __fp16 *restrict vtcm_dst,
              const float *restrict src,
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
-index 721fa2162..aad6af68a 100644
+index 721fa21..aad6af6 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
 @@ -83,6 +83,7 @@ struct htp_context {
@@ -1788,7 +1788,7 @@ index 721fa2162..aad6af68a 100644
  
      // Persistent DDR scratchpad for MUL_MAT_ID mappings
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
-index 7c4b97307..76ee896b2 100644
+index 7c4b973..76ee896 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
 @@ -11,6 +11,16 @@ enum htp_status {
@@ -1817,7 +1817,7 @@ index 7c4b97307..76ee896b2 100644
      HTP_OP_INVALID
  };
 diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
-index 01c671679..082a3fbd2 100644
+index 01c6716..082a3fb 100644
 --- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
 +++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
 @@ -510,6 +510,55 @@ static inline HVX_VectorPair accum_4bit_32x2(
@@ -1895,7 +1895,7 @@ index 01c671679..082a3fbd2 100644
          HVX_Vector v_sum_c1 = Q6_V_hi_W(v_sums);
  
 diff --git a/ggml/src/ggml-hexagon/htp/hvx-quant.h b/ggml/src/ggml-hexagon/htp/hvx-quant.h
-index b0ca6ecf6..cd62dddaa 100644
+index b0ca6ec..cd62ddd 100644
 --- a/ggml/src/ggml-hexagon/htp/hvx-quant.h
 +++ b/ggml/src/ggml-hexagon/htp/hvx-quant.h
 @@ -519,12 +519,13 @@ static inline void hvx_dequantize_row_tiled_q4_0_f32(float * dst_spad, const uin
@@ -1916,7 +1916,7 @@ index b0ca6ecf6..cd62dddaa 100644
          const HVX_Vector scales = hvx_vmem(tile + 512);
 diff --git a/ggml/src/ggml-hexagon/htp/layer-boundary-kernel.h b/ggml/src/ggml-hexagon/htp/layer-boundary-kernel.h
 new file mode 100644
-index 000000000..b33a0f5c9
+index 0000000..b33a0f5
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/layer-boundary-kernel.h
 @@ -0,0 +1,97 @@
@@ -2019,7 +2019,7 @@ index 000000000..b33a0f5c9
 +}
 diff --git a/ggml/src/ggml-hexagon/htp/layer-boundary-ops.c b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.c
 new file mode 100644
-index 000000000..7819f8fe3
+index 0000000..7819f8f
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.c
 @@ -0,0 +1,163 @@
@@ -2188,7 +2188,7 @@ index 000000000..7819f8fe3
 +}
 diff --git a/ggml/src/ggml-hexagon/htp/layer-boundary-ops.h b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.h
 new file mode 100644
-index 000000000..4a2b64e4a
+index 0000000..4a2b64e
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.h
 @@ -0,0 +1,50 @@
@@ -2243,7 +2243,7 @@ index 000000000..4a2b64e4a
 +
 +#endif // HTP_LAYER_BOUNDARY_OPS_H
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index ad457d1a6..f5059fc14 100644
+index ad457d1..be4f0c4 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
 @@ -16,6 +16,8 @@
@@ -2255,7 +2255,15 @@ index ad457d1a6..f5059fc14 100644
  #include <remote.h>
  #include <string.h>
  #include <stdatomic.h>
-@@ -707,10 +709,14 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+@@ -36,6 +38,7 @@
+ #include "htp-trace.h"
+ #include "allreduce-ops.h"
+ #include "dsv4-hc-ops.h"
++#include "layer-boundary-ops.h"
+ #include "htp-fence.h"
+ 
+ #define HMX_QUEUE_CAPACITY     128
+@@ -707,10 +710,14 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
          qurt_thread_attr_set_stack_size(&attr, size_main_stack);
          qurt_thread_attr_set_priority(&attr, main_prio);
          qurt_thread_attr_set_name(&attr, "htp-main");
@@ -2270,7 +2278,7 @@ index ad457d1a6..f5059fc14 100644
              htp_iface_stop(handle);
              return AEE_ENOMEMORY;
          }
-@@ -733,6 +739,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+@@ -733,6 +740,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
          atomic_store(&ctx->killed, true);
          int status;
          (void) qurt_thread_join(ctx->main_thread, &status);
@@ -2278,7 +2286,7 @@ index ad457d1a6..f5059fc14 100644
          ctx->main_thread = 0;
      }
  
-@@ -1071,6 +1078,9 @@ static int execute_op(struct htp_ops_context * octx) {
+@@ -1071,6 +1079,9 @@ static int execute_op(struct htp_ops_context * octx) {
          case HTP_OP_GATED_DELTA_NET:
              return op_gated_delta_net(octx);
  
@@ -2288,7 +2296,7 @@ index ad457d1a6..f5059fc14 100644
          case HTP_OP_LIGHTNING_INDEXER:
              return op_lightning_indexer(octx);
  
-@@ -1088,14 +1098,14 @@ static int execute_op(struct htp_ops_context * octx) {
+@@ -1088,14 +1099,14 @@ static int execute_op(struct htp_ops_context * octx) {
      return HTP_STATUS_NO_SUPPORT;
  }
  
@@ -2305,7 +2313,7 @@ index ad457d1a6..f5059fc14 100644
              return true;
          }
      }
-@@ -1141,8 +1151,45 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+@@ -1141,8 +1152,45 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
      return false;
  }
  
@@ -2353,7 +2361,7 @@ index ad457d1a6..f5059fc14 100644
      uint32_t b_reuse = 0; // buf reuse count
  
      uint64_t m_vmem  = 0; // mapped vmem
-@@ -1159,7 +1206,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1159,7 +1207,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
          FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
      }
  
@@ -2362,7 +2370,7 @@ index ad457d1a6..f5059fc14 100644
  
      // See how much vmem we have mmaped right now
      for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-@@ -1174,7 +1221,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1174,7 +1222,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
      if ((m_vmem + e_vmem) > ctx->max_vmem) {
          // Drop unused mappings
          for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
@@ -2371,7 +2379,7 @@ index ad457d1a6..f5059fc14 100644
              if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
                  drop_mmap(ctx, ctx->mmap + i);
              }
-@@ -1192,6 +1239,11 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1192,6 +1240,11 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
          FARF(HIGH, "prep-buf #%u : pass1 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
      }
  
@@ -2383,7 +2391,7 @@ index ad457d1a6..f5059fc14 100644
      if (!mmap_ok) {
          // Attempt defragmentation: drop 32-bit mappings and remap (pass 2)
          FARF(HIGH, "prep-bufs : dropping 32-bit mappings to defragment address space");
-@@ -1213,6 +1265,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1213,6 +1266,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
              FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
          }
      }
@@ -2391,7 +2399,7 @@ index ad457d1a6..f5059fc14 100644
  }
  
  static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
-@@ -1341,9 +1394,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+@@ -1341,9 +1395,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
      memset(ctx->dirty_ranges, 0, sizeof(ctx->dirty_ranges));
      htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
  
@@ -2403,7 +2411,7 @@ index ad457d1a6..f5059fc14 100644
  
      prep_tensors(ctx, bufs, tens, n_tens);
  
-@@ -1426,6 +1478,23 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+@@ -1426,6 +1479,23 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
  #define DSPQUEUE_POLL_TIMEOUT_USEC 100
  #define DSPQUEUE_POLL_COUNT        100
  
@@ -2427,7 +2435,7 @@ index ad457d1a6..f5059fc14 100644
  static void process_ops(struct htp_context * ctx) {
      dspqueue_t queue = ctx->dsp_queue;
      int err;
-@@ -1434,37 +1503,91 @@ static void process_ops(struct htp_context * ctx) {
+@@ -1434,37 +1504,91 @@ static void process_ops(struct htp_context * ctx) {
  
      vtcm_acquire(ctx);
  
@@ -2539,7 +2547,7 @@ index ad457d1a6..f5059fc14 100644
  
      vtcm_release(ctx);
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
-index fb15310cf..898ec57cd 100644
+index fb15310..898ec57 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
 @@ -248,6 +248,179 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
@@ -3464,7 +3472,7 @@ index fb15310cf..898ec57cd 100644
                  FARF(ERROR, "HMX matmul ID NX failed for expert %u weight %u, error %d\n", cur_a, p, ret);
                  return HTP_STATUS_NO_SUPPORT;
 diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
-index 0c16fe7b8..f1fdddb08 100644
+index 0c16fe7..f1fdddb 100644
 --- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
 @@ -61,13 +61,14 @@ enum htp_mm_kernel_type {
@@ -3485,7 +3493,7 @@ index 0c16fe7b8..f1fdddb08 100644
      int32_t  n_chunk;            // Col chunk size (N chunk)
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
 new file mode 100644
-index 000000000..e7dca554b
+index 0000000..e7dca55
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
 @@ -0,0 +1,21 @@
@@ -3512,7 +3520,7 @@ index 000000000..e7dca554b
 +SOFTWARE.
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
 new file mode 100644
-index 000000000..fdb8b3f22
+index 0000000..fdb8b3f
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/candidate.c
 @@ -0,0 +1,106 @@
@@ -3624,7 +3632,7 @@ index 000000000..fdb8b3f22
 +}
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
 new file mode 100644
-index 000000000..e23421e56
+index 0000000..e23421e
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/qedge_prefill4/kernel.h
 @@ -0,0 +1,27 @@
@@ -3656,7 +3664,7 @@ index 000000000..e23421e56
 +
 +#endif
 diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.c b/ggml/src/ggml-hexagon/htp/ssm-conv.c
-index d75304fef..7fed2156d 100644
+index d75304f..7fed215 100644
 --- a/ggml/src/ggml-hexagon/htp/ssm-conv.c
 +++ b/ggml/src/ggml-hexagon/htp/ssm-conv.c
 @@ -20,6 +20,8 @@
@@ -3966,7 +3974,7 @@ index d75304fef..7fed2156d 100644
  
      switch (dst->type) {
 diff --git a/ggml/src/ggml-hexagon/htp/ssm-conv.h b/ggml/src/ggml-hexagon/htp/ssm-conv.h
-index 7c3f3041f..71c814eac 100644
+index 7c3f304..71c814e 100644
 --- a/ggml/src/ggml-hexagon/htp/ssm-conv.h
 +++ b/ggml/src/ggml-hexagon/htp/ssm-conv.h
 @@ -8,6 +8,31 @@
@@ -4002,7 +4010,7 @@ index 7c3f3041f..71c814eac 100644
      uint32_t n_hvx;
      uint32_t d_conv;
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 6ec3cff44..ad65e70d7 100644
+index 6ec3cff..ad65e70 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -388,6 +388,13 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
@@ -4020,7 +4028,7 @@ index 6ec3cff44..ad65e70d7 100644
  
      ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index c0ee6fa03..ad248e9b7 100644
+index c0ee6fa..ad248e9 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -398,6 +398,13 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
