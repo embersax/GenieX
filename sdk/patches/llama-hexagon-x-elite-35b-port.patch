@@ -1,12 +1,13 @@
 diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-index c38d0005c..8bf1725b2 100644
+index c38d0005c..c9fe2230a 100644
 --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
-@@ -137,6 +137,16 @@ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+@@ -137,6 +137,18 @@ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
  int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
  int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
  int    opt_gdn_select    = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
 +int    opt_gdn_fold      = 1; // decode-time GDN folds: 1 = state-direct + gates, 0 = off (GGML_HEXAGON_GDN_FOLD)
++int    opt_layer_fold    = 0; // decode layer-boundary fold SIGMOID->MUL->ADD->ADD->RMS_NORM(+MUL) into one op (GGML_HEXAGON_LAYER_FOLD), 0 = off (default)
 +int    opt_gdn_depth     = 2; // decode GDN: state buffers per HVX thread in the DMA ring, 2 = stock (GGML_HEXAGON_GDN_DEPTH)
 +int    opt_gdn_wb        = 0; // decode GDN: 1 = HVX-store state write-back instead of DMA (GGML_HEXAGON_GDN_WB)
 +int    opt_mmid_cpu_max_rows = 0; // MUL_MAT_ID with fewer activation rows per expert than this stays on the CPU (GGML_HEXAGON_MMID_CPU_MAX_ROWS), 0 = off
@@ -16,10 +17,11 @@ index c38d0005c..8bf1725b2 100644
 +int    opt_mmid_prep     = 7; // MoE HMX prefill prep bits (GGML_HEXAGON_MMID_PREP), default 7 (all on: p512 +20.8 %, p1024 +17.3 %, text exact on the X Elite, session 6): 1 = stage the expert's activation once for both NX weights, 2 = keep the first weight DMA in flight during the activation convert, 4 = reuse the per-expert chunk plan (skips ~64 64-bit divisions per call); 0 = stock order
 +int    opt_mmid_hmx_min_rows = 0; // MUL_MAT_ID: use HVX below this many activation rows per expert (GGML_HEXAGON_MMID_HMX_MIN_ROWS), 0 = stock
 +int    opt_conv_fold     = 1; // decode-time direct ssm-conv fold (CONCAT+CPY+SSM_CONV[+SILU]), 0 = off (GGML_HEXAGON_CONV_FOLD)
++int    opt_moe_wsum      = 0; // decode MoE weighted sum: fold MUL(experts, weights) into the ADD_NX of the expert rows (GGML_HEXAGON_MOE_WSUM), 0 = off (default)
  int    opt_ar_select     = 2; // 2 = fused ALLREDUCE+ADD (default), 1 = unfused ALLREDUCE, 0 = fallback to CPY+FENCE
  int    opt_ar_scatter    = 1; // 1 = reduce-scatter the fused ALLREDUCE+ADD (default), 0 = full reduction
  
-@@ -166,6 +176,15 @@ static const char * status_to_str(uint32_t status) {
+@@ -166,6 +178,15 @@ static const char * status_to_str(uint32_t status) {
              return "VTCM-TOO-SMALL";
          case HTP_STATUS_INTERNAL_ERR:
              return "INTERNAL-ERROR";
@@ -35,7 +37,7 @@ index c38d0005c..8bf1725b2 100644
          default:
              return "UNKNOWN";
      }
-@@ -1215,7 +1234,8 @@ struct ggml_hexagon_opbatch {
+@@ -1215,7 +1236,8 @@ struct ggml_hexagon_opbatch {
      unsigned int n_bufs_max;
      unsigned int n_tens_max;
      unsigned int n_ops_max;
@@ -45,7 +47,7 @@ index c38d0005c..8bf1725b2 100644
  
      void reset() {
          n_bufs = 0;
-@@ -1234,7 +1254,8 @@ struct ggml_hexagon_opbatch {
+@@ -1234,7 +1256,8 @@ struct ggml_hexagon_opbatch {
          n_ops_max  = batch_size;
          n_tens_max = std::min<size_t>(n_ops_max * 4 + HTP_OP_MAX_INPUTS + HTP_OP_MAX_OUTPUTS, HTP_OP_MAX_TENSORS);
  
@@ -55,7 +57,7 @@ index c38d0005c..8bf1725b2 100644
  
          ops.resize(n_ops_max);
  
-@@ -1422,9 +1443,16 @@ struct ggml_hexagon_opbatch {
+@@ -1422,9 +1445,16 @@ struct ggml_hexagon_opbatch {
              fit_tensor(output);
          }
  
@@ -75,7 +77,7 @@ index c38d0005c..8bf1725b2 100644
  
          return true;
      }
-@@ -2440,6 +2468,360 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
+@@ -2440,6 +2470,360 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
      }
  }
  
@@ -436,7 +438,7 @@ index c38d0005c..8bf1725b2 100644
  static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
      auto sess = static_cast<ggml_hexagon_session *>(backend->context);
  
-@@ -2462,9 +2844,17 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+@@ -2462,9 +2846,17 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
  
          computed_nodes.reserve(graph->n_nodes);
  
@@ -455,7 +457,7 @@ index c38d0005c..8bf1725b2 100644
                  continue;
              }
  
-@@ -2473,8 +2863,40 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+@@ -2473,8 +2865,40 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                  GGML_ABORT("\nggml-hex: graph-compute %s is not supported\n", ggml_op_desc(n));
              }
  
@@ -498,7 +500,7 @@ index c38d0005c..8bf1725b2 100644
  
              computed_nodes.push_back(std::move(node));
          }
-@@ -3057,6 +3479,23 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -3057,6 +3481,23 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
          return false;
      }
  
@@ -522,34 +524,38 @@ index c38d0005c..8bf1725b2 100644
      bool supp = false;
      if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
          supp = true;
-@@ -3468,6 +3907,16 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -3468,6 +3909,18 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
      const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
      const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
      const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
 +    const char * str_gdn_fold = getenv("GGML_HEXAGON_GDN_FOLD");
++    const char * str_layer_fold = getenv("GGML_HEXAGON_LAYER_FOLD");
 +    const char * str_gdn_depth = getenv("GGML_HEXAGON_GDN_DEPTH");
 +    const char * str_mv_group = getenv("GGML_HEXAGON_MV_GROUP");
 +    const char * str_gdn_wb = getenv("GGML_HEXAGON_GDN_WB");
 +    const char * str_topk_fold = getenv("GGML_HEXAGON_TOPK_FOLD");
 +    const char * str_mmid_cpu = getenv("GGML_HEXAGON_MMID_CPU_MAX_ROWS");
 +    const char * str_conv_fold = getenv("GGML_HEXAGON_CONV_FOLD");
++    const char * str_moe_wsum = getenv("GGML_HEXAGON_MOE_WSUM");
 +    const char * str_batch_vmem = getenv("GGML_HEXAGON_BATCH_VMEM");
 +    const char * str_mmid_hmx = getenv("GGML_HEXAGON_MMID_HMX_MIN_ROWS");
 +    const char * str_mmid_prep = getenv("GGML_HEXAGON_MMID_PREP");
      const char * str_ar_select = getenv("GGML_HEXAGON_AR_SELECT");
      const char * str_ar_scatter = getenv("GGML_HEXAGON_AR_SCATTER");
      const char * str_ndev     = getenv("GGML_HEXAGON_NDEV");
-@@ -3535,6 +3984,16 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -3535,6 +3988,18 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
      opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
      opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
      opt_gdn_select    = str_gdn_select    ? atoi(str_gdn_select)          : opt_gdn_select;
 +    opt_gdn_fold      = str_gdn_fold      ? atoi(str_gdn_fold)            : opt_gdn_fold;
++    opt_layer_fold    = str_layer_fold    ? atoi(str_layer_fold)          : opt_layer_fold;   // default off: 1 = fold the decode layer boundary (T=1)
 +    opt_gdn_depth     = str_gdn_depth     ? atoi(str_gdn_depth)           : opt_gdn_depth;
 +    opt_mv_group      = str_mv_group      ? atoi(str_mv_group)            : opt_mv_group;
 +    opt_gdn_wb        = str_gdn_wb        ? atoi(str_gdn_wb)              : opt_gdn_wb;
 +    opt_topk_fold     = str_topk_fold     ? atoi(str_topk_fold)           : opt_topk_fold;
 +    opt_mmid_cpu_max_rows = str_mmid_cpu  ? atoi(str_mmid_cpu)            : opt_mmid_cpu_max_rows;
 +    opt_conv_fold     = str_conv_fold     ? atoi(str_conv_fold)           : opt_conv_fold;
++    opt_moe_wsum      = str_moe_wsum      ? atoi(str_moe_wsum)            : opt_moe_wsum;   // default off: 1 = fold the MoE weighted sum (T=1)
 +    opt_batch_vmem    = str_batch_vmem    ? ((size_t) strtoull(str_batch_vmem, NULL, 0)) << 20 : opt_batch_vmem;
 +    opt_mmid_hmx_min_rows = str_mmid_hmx  ? atoi(str_mmid_hmx)               : opt_mmid_hmx_min_rows;
 +    opt_mmid_prep     = str_mmid_prep     ? atoi(str_mmid_prep)            : opt_mmid_prep;
@@ -557,20 +563,22 @@ index c38d0005c..8bf1725b2 100644
      opt_ar_scatter    = str_ar_scatter    ? atoi(str_ar_scatter)          : opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
-index 4e9e54415..569bf6498 100644
+index 4e9e54415..904b8a9c9 100644
 --- a/ggml/src/ggml-hexagon/htp-common.h
 +++ b/ggml/src/ggml-hexagon/htp-common.h
-@@ -25,6 +25,16 @@ extern int    opt_fa_select;
+@@ -25,6 +25,18 @@ extern int    opt_fa_select;
  extern int    opt_fa_split;
  extern int    opt_li_select;
  extern int    opt_gdn_select;
 +extern int    opt_gdn_fold;
++extern int    opt_layer_fold;
 +extern int    opt_gdn_depth;
 +extern int    opt_gdn_wb;
 +extern int    opt_topk_fold;
 +void htp_kparams_sort_topk_override(int k);
 +extern int    opt_mv_group;
 +extern int    opt_conv_fold;
++extern int    opt_moe_wsum;
 +extern size_t opt_batch_vmem;
 +extern int    opt_mmid_hmx_min_rows;
 +extern int    opt_mmid_prep;
@@ -578,10 +586,16 @@ index 4e9e54415..569bf6498 100644
  extern int    opt_ar_scatter;
  
 diff --git a/ggml/src/ggml-hexagon/htp-fusion.cpp b/ggml/src/ggml-hexagon/htp-fusion.cpp
-index eb0862669..087cc5dd2 100644
+index eb0862669..12cfac410 100644
 --- a/ggml/src/ggml-hexagon/htp-fusion.cpp
 +++ b/ggml/src/ggml-hexagon/htp-fusion.cpp
-@@ -382,13 +382,19 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
+@@ -1,4 +1,5 @@
+ #include "htp-fusion.h"
++#include "htp/layer-boundary-ops.h"
+ #include "htp-kparams.h"
+ #include "ggml-impl.h"
+ 
+@@ -382,13 +383,19 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
  static bool fuse_ssm_conv_silu(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
      GGML_UNUSED(sess);
      if (prev.opcode != HTP_OP_SSM_CONV) return false;
@@ -602,6 +616,359 @@ index eb0862669..087cc5dd2 100644
      if (!ggml_are_same_layout(conv_dst, dst)) return false;
      if (htp_tensors_overlap(dst, prev.src0()) || htp_tensors_overlap(dst, prev.src1())) return false;
  
+@@ -486,14 +493,100 @@ static bool fuse_mul_mul_scalar(const ggml_hexagon_session * sess, htp_opnode &
+     return true;
+ }
+ 
++// MoE weighted sum (decode, T = 1): MUL(experts [n_embd, n_used, 1] F32, weights [1, n_used, 1] F32) followed by the ADD
++// chain of its per-row views. The MUL node is dropped and the first ADD becomes a weighted n-ary add whose inputs are the
++// un-weighted expert rows (views rebased onto `experts`) plus the weights as the LAST input (kparams->src_scaled); the
++// following ADDs are appended by fuse_binary_nx. The DSP scales each input chunk in place with the stock scalar-mul leaf
++// before the unchanged add sequence, so the fp32 words equal the stock MUL + ADD_NX result (docs/wsum-fold-design).
++// Default off (GGML_HEXAGON_MOE_WSUM=1). Any mismatch returns false and the stock MUL + ADD_NX path runs unchanged.
++static bool htp_wsum_is_row_view(const ggml_tensor * v, const ggml_tensor * mul, const ggml_tensor * experts, size_t row) {
++    return v && v->op == GGML_OP_VIEW && v->view_src == mul && v->type == GGML_TYPE_F32 &&
++           v->view_offs == row * mul->nb[1] &&
++           v->ne[0] == experts->ne[0] && v->ne[1] == 1 && v->ne[2] == 1 && v->ne[3] == 1 &&
++           ggml_is_contiguous(v);
++}
++
++static const ggml_tensor * htp_wsum_rebase_view(htp_opnode & prev, const ggml_tensor * v, const ggml_tensor * experts, size_t row) {
++    ggml_tensor t = *v;
++    t.buffer    = experts->buffer;
++    t.data      = (char *) experts->data + row * experts->nb[1];
++    t.view_src  = (ggml_tensor *) experts;
++    t.view_offs = row * experts->nb[1];
++    return prev.add_dummy(t);
++}
++
++static bool fuse_moe_wsum(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
++    if (!opt_moe_wsum) return false;
++    if (prev.opcode != HTP_OP_MUL || !prev.fused.empty() || prev.inputs.size() != 2 || prev.outputs.size() != 1) return false;
++    if (cur.opcode != HTP_OP_ADD || cur.inputs.size() != 2) return false;
++
++    const ggml_tensor * mul     = prev.node;
++    const ggml_tensor * experts = prev.inputs[0];
++    const ggml_tensor * weights = prev.inputs[1];
++    if (!mul || !experts || !weights) return false;
++    if (!(ggml_hexagon_tensor_get_flags(mul) & HTP_TENSOR_WSUM)) return false;   // tagged by htp_fusion_tag_graph
++
++    const int64_t n_used = experts->ne[1];
++    if (n_used < 2 || n_used + 1 >= HTP_OP_MAX_INPUTS) return false;             // n_used views + weights, and the DSP needs n_srcs < HTP_OP_MAX_INPUTS
++    if (experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32) return false;
++    if (experts->ne[2] != 1 || experts->ne[3] != 1) return false;                // T = 1 only (decode)
++    if (!ggml_is_contiguous(experts) || experts->nb[1] != experts->ne[0] * sizeof(float) || (experts->nb[1] % 128) != 0) return false;
++    if (weights->ne[0] != 1 || weights->ne[1] != n_used || weights->ne[2] != 1 || weights->ne[3] != 1 || !ggml_is_contiguous(weights)) return false;
++    if (mul->ne[0] != experts->ne[0] || mul->ne[1] != n_used || mul->nb[1] != experts->nb[1]) return false;
++
++    const auto * k0 = prev.kparams<htp_binary_kernel_params>();
++    if (k0->kernel_type != HTP_BINARY_KERNEL_SCALAR) return false;              // the stock MUL must be the scalar-path broadcast
++
++    const ggml_tensor * v0 = cur.src0();
++    const ggml_tensor * v1 = cur.src1();
++    if (!htp_wsum_is_row_view(v0, mul, experts, 0) || !htp_wsum_is_row_view(v1, mul, experts, 1)) return false;
++
++    const ggml_tensor * dst = cur.dst();
++    if (!dst || dst->type != GGML_TYPE_F32 || !ggml_are_same_shape(dst, v0) || !ggml_is_contiguous(dst)) return false;
++    if (htp_inplace_overlap_unsafe(dst, experts) || htp_inplace_overlap_unsafe(dst, weights)) return false;
++    if (htp_tensors_overlap(experts, weights)) return false;
++
++    const auto * k1 = cur.kparams<htp_binary_kernel_params>();
++    if (k1->kernel_type != HTP_BINARY_KERNEL_CHUNKED || k1->is_scalar) return false;   // the ADD of two contiguous rows is chunked
++
++    struct htp_binary_kernel_params kparams = *k1;
++    kparams.src_scaled = 1;
++    struct htp_binary_vtcm_layout L;
++    memset(&L, 0, sizeof(L));
++    const size_t vtcm_size = htp_session_vtcm_size(sess);
++    if (!htp_binary_solve_chunked(&L, &kparams, (uint32_t) ggml_nelements(v0), (uint32_t) sizeof(float),
++                                  htp_session_n_hvx(sess), 2, false, vtcm_size)) {
++        return false;
++    }
++    kparams.rows_per_buffer = L.rows_per_buffer;
++    kparams.vtcm_size       = (uint32_t) L.total_bytes;
++
++    const ggml_tensor * d0 = htp_wsum_rebase_view(prev, v0, experts, 0);
++    const ggml_tensor * d1 = htp_wsum_rebase_view(prev, v1, experts, 1);
++
++    prev.opcode = HTP_OP_ADD;
++    prev.inputs.clear();
++    prev.inputs.push_back(d0);
++    prev.inputs.push_back(d1);
++    prev.inputs.push_back(weights);
++    prev.outputs.clear();
++    prev.outputs.push_back(dst);
++    prev.fused.push_back(cur.node);
++    prev.set_kparams(kparams);
++    return true;
++}
++
+ static bool fuse_binary_nx(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
+     if (prev.opcode != cur.opcode) return false;
+ 
+-    const uint32_t curr_n = (uint32_t) prev.inputs.size();
+-    if (curr_n < 2 || curr_n >= HTP_OP_MAX_INPUTS) return false;
+-
+     const auto * k0 = prev.kparams<htp_binary_kernel_params>();
+     const auto * k1 = cur.kparams<htp_binary_kernel_params>();
++
++    // a weighted n-ary add (fuse_moe_wsum) carries the weights as its last input; the data inputs come before it
++    const bool     scaled = (cur.opcode == HTP_OP_ADD) && k0->src_scaled;
++    const uint32_t curr_n = (uint32_t) prev.inputs.size() - (scaled ? 1 : 0);
++    if (curr_n < 2 || curr_n + (scaled ? 2 : 1) > HTP_OP_MAX_INPUTS) return false;
++    if (scaled && curr_n + 1 >= HTP_OP_MAX_INPUTS) return false;   // DSP: n_srcs < HTP_OP_MAX_INPUTS (weights slot)
+     const bool k0_ok = (k0->kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE) ||
+                        (k0->kernel_type == HTP_BINARY_KERNEL_CHUNKED && !k0->is_scalar);
+     const bool k1_ok = (k1->kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE) ||
+@@ -504,6 +597,16 @@ static bool fuse_binary_nx(const ggml_hexagon_session * sess, htp_opnode & prev,
+     const ggml_tensor * new_src = nullptr;
+     if (!htp_match_consumer(prev, cur, is_comm, &new_src)) return false;
+ 
++    if (scaled) {
++        // the next operand must be row curr_n of the folded MUL's output; rebase it onto the un-weighted experts
++        const ggml_tensor * mul     = prev.node;
++        const ggml_tensor * experts = prev.inputs[0] ? prev.inputs[0]->view_src : nullptr;
++        if (!mul || !experts || !htp_wsum_is_row_view(new_src, mul, experts, curr_n)) return false;
++        if (k1->kernel_type != HTP_BINARY_KERNEL_CHUNKED || k1->is_scalar) return false;
++        if (!ggml_are_same_shape(prev.inputs[0], new_src)) return false;
++        new_src = htp_wsum_rebase_view(prev, new_src, experts, curr_n);
++    }
++
+     const ggml_tensor * src0 = prev.inputs[0];
+     const ggml_tensor * dst  = cur.dst();
+     if (!ggml_are_same_shape(src0, prev.inputs[1]) ||
+@@ -519,7 +622,7 @@ static bool fuse_binary_nx(const ggml_hexagon_session * sess, htp_opnode & prev,
+     memset(&L, 0, sizeof(L));
+ 
+     const uint32_t n_srcs = curr_n + 1;
+-    if (k0->kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE || k1->kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE) {
++    if (!scaled && (k0->kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE || k1->kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE)) {
+         if (k0->kernel_type != HTP_BINARY_KERNEL_SAME_SHAPE) {
+             kparams = *k1;
+         }
+@@ -555,13 +658,136 @@ static bool fuse_binary_nx(const ggml_hexagon_session * sess, htp_opnode & prev,
+     kparams.rows_per_buffer = L.rows_per_buffer;
+     kparams.vtcm_size       = (uint32_t) L.total_bytes;
+ 
+-    prev.inputs.push_back(new_src);
++    if (scaled) {
++        prev.inputs.insert(prev.inputs.begin() + curr_n, new_src);   // keep the weights as the last input
++    } else {
++        prev.inputs.push_back(new_src);
++    }
+     prev.outputs[0] = dst;
+     prev.fused.push_back(cur.node);
+     prev.set_kparams(kparams);
+     return true;
+ }
+ 
++// ---- decode (T = 1) layer boundary fold: SIGMOID([1]) -> MUL -> ADD -> ADD -> RMS_NORM(+MUL) -> HTP_OP_LAYER_BOUNDARY ----
++// Built one consumer at a time (stage 2..6, see htp/layer-boundary-ops.h), each stage a complete exact op, so a chain
++// that stops early (last layer, output norm variants) still replaces exactly the ops it absorbed. Default off
++// (GGML_HEXAGON_LAYER_FOLD=1). Any mismatch returns false and the stock ops run unchanged.
++static bool lb_row_tensor_ok(const ggml_tensor * t, int64_t n) {
++    return t && t->type == GGML_TYPE_F32 && t->ne[0] == n && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1 &&
++           ggml_is_contiguous(t) && (n * (int64_t) sizeof(float)) % 128 == 0;
++}
++
++static bool lb_consumes(const htp_opnode & cur, const ggml_tensor * t, const ggml_tensor ** other) {
++    if (htp_same_tensor_data(cur.src0(), t)) { if (other) *other = cur.src1(); return true; }
++    if (htp_same_tensor_data(cur.src1(), t)) { if (other) *other = cur.src0(); return true; }
++    return false;
++}
++
++// stage 2: prev = SIGMOID of a 1-element tensor, cur = MUL(shexp, sigmoid) on the binary scalar path
++static bool fuse_layer_boundary_start(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
++    if (!opt_layer_fold) return false;
++    if (prev.opcode != HTP_OP_UNARY_SIGMOID || !prev.fused.empty() || prev.inputs.size() != 1 || prev.outputs.size() != 1) return false;
++    if (cur.opcode != HTP_OP_MUL || cur.inputs.size() != 2) return false;
++
++    const ggml_tensor * gate = prev.src0();
++    const ggml_tensor * sig  = prev.dst();
++    if (!gate || !sig || gate->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32) return false;
++    if (gate->ne[0] != 1 || gate->ne[1] != 1 || gate->ne[2] != 1 || gate->ne[3] != 1) return false;
++    if (sig->ne[0] != 1 || sig->ne[1] != 1 || sig->ne[2] != 1 || sig->ne[3] != 1) return false;
++    if (!ggml_hexagon_tensor_is_fuseable(sig)) return false;              // the sigmoid value has one consumer: this MUL
++
++    const ggml_tensor * shexp = nullptr;
++    if (!lb_consumes(cur, sig, &shexp) || !shexp) return false;
++    const int64_t n = shexp->ne[0];
++    if (!lb_row_tensor_ok(shexp, n) || n > HTP_LB_MAX_N) return false;
++    const ggml_tensor * dst = cur.dst();
++    if (!lb_row_tensor_ok(dst, n)) return false;
++
++    const auto * k1 = cur.kparams<htp_binary_kernel_params>();
++    if (k1->kernel_type != HTP_BINARY_KERNEL_SCALAR) return false;         // stock computes MUL(row, [1]) on the scalar path
++    if (htp_inplace_overlap_unsafe(dst, gate) || htp_inplace_overlap_unsafe(dst, shexp)) return false;
++
++    struct htp_layer_boundary_kernel_params kp;
++    memset(&kp, 0, sizeof(kp));
++    kp.n         = (uint32_t) n;
++    kp.stages    = 2;
++    kp.row_bytes = (uint32_t) (n * sizeof(float));
++    kp.vtcm_size = htp_layer_boundary_vtcm_size((uint32_t) n);
++    kp.n_hvx     = 1;
++    if (kp.vtcm_size > htp_session_vtcm_size(sess)) return false;
++
++    prev.opcode  = HTP_OP_LAYER_BOUNDARY;
++    prev.inputs  = { gate, shexp };
++    prev.outputs = { dst };
++    prev.fused.push_back(cur.node);
++    prev.set_kparams(kp);
++    return true;
++}
++
++// stages 3..6: prev = HTP_OP_LAYER_BOUNDARY, cur = the next op of the chain consuming prev's last output
++static bool fuse_layer_boundary_extend(const ggml_hexagon_session * sess, htp_opnode & prev, const htp_opnode & cur) {
++    GGML_UNUSED(sess);
++    if (!opt_layer_fold || prev.opcode != HTP_OP_LAYER_BOUNDARY) return false;
++    struct htp_layer_boundary_kernel_params kp = *prev.kparams<htp_layer_boundary_kernel_params>();
++    const int64_t n = kp.n;
++    const ggml_tensor * last = prev.dst();   // outputs.back(): gated / ffn_out / l_out / rms
++    const ggml_tensor * dst  = cur.dst();
++    if (!last || !dst) return false;
++
++    switch (kp.stages) {
++        case 2:   // ADD(moe_out, gated) -> ffn_out
++        case 3: { // ADD(ffn_out, residual) -> l_out
++            if (cur.opcode != HTP_OP_ADD || cur.inputs.size() != 2) return false;
++            if (!ggml_hexagon_tensor_is_fuseable(last)) return false;   // gated / ffn_out have this ADD as their only consumer
++            const ggml_tensor * other = nullptr;
++            if (!lb_consumes(cur, last, &other) || !other) return false;
++            if (!lb_row_tensor_ok(other, n) || !lb_row_tensor_ok(dst, n)) return false;
++            const auto * k1 = cur.kparams<htp_binary_kernel_params>();
++            if (k1->kernel_type == HTP_BINARY_KERNEL_SCALAR || k1->is_scalar) return false;   // stock: same-shape / chunked row add
++            if (htp_inputs_overlap_unsafe(prev, dst, other)) return false;
++            // ADD is commutative and IEEE addition is commutative bit for bit, so either operand order is exact
++            prev.inputs.push_back(other);
++            prev.outputs[0] = dst;
++            prev.fused.push_back(cur.node);
++            kp.stages++;
++            prev.set_kparams(kp);
++            return true;
++        }
++        case 4: { // RMS_NORM(l_out) -> rms; l_out stays an output (next layer's residual)
++            if (cur.opcode != HTP_OP_RMS_NORM || cur.inputs.size() != 1) return false;
++            if (!htp_same_tensor_data(cur.src0(), last)) return false;
++            if (!lb_row_tensor_ok(dst, n)) return false;
++            if (htp_inputs_overlap_unsafe(prev, dst) || htp_inplace_overlap_unsafe(dst, last)) return false;
++            float eps = 0.0f;
++            memcpy(&eps, (const float *) cur.params + 0, sizeof(float));
++            kp.eps    = eps;
++            kp.scale  = 0.0f;
++            kp.stages = 5;
++            prev.outputs.push_back(dst);
++            prev.fused.push_back(cur.node);
++            prev.set_kparams(kp);
++            return true;
++        }
++        case 5: { // MUL(rms, w) -> normed (stock RMS_NORM+MUL): w is a row [n] broadcast over one row
++            if (cur.opcode != HTP_OP_MUL || cur.inputs.size() != 2 || prev.outputs.size() != 2) return false;
++            if (!ggml_hexagon_tensor_is_fuseable(last)) return false;   // rms has this MUL as its only consumer
++            const ggml_tensor * w = nullptr;
++            if (!lb_consumes(cur, last, &w) || !w) return false;
++            if (!lb_row_tensor_ok(w, n) || !lb_row_tensor_ok(dst, n)) return false;
++            if (htp_inputs_overlap_unsafe(prev, dst, w) || htp_inplace_overlap_unsafe(dst, prev.outputs[0])) return false;
++            prev.inputs.push_back(w);
++            prev.outputs[1] = dst;
++            prev.fused.push_back(cur.node);
++            kp.stages = 6;
++            prev.set_kparams(kp);
++            return true;
++        }
++        default:
++            return false;
++    }
++}
++
+ bool htp_fusion_can_stack(const struct ggml_tensor * a) {
+     if (!a || !a->src[0] || !a->src[1]) return false;
+     switch (a->op) {
+@@ -620,10 +846,43 @@ int htp_fusion_max(const struct ggml_cgraph * graph, int idx) {
+     return f;
+ }
+ 
++static bool htp_wsum_tag_candidate(const struct ggml_cgraph * graph, int i) {
++    const ggml_tensor * node = graph->nodes[i];
++    const ggml_tensor * experts = node->src[0];
++    const ggml_tensor * weights = node->src[1];
++    if (node->op != GGML_OP_MUL || !experts || !weights) return false;
++    if (node->type != GGML_TYPE_F32 || experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32) return false;
++    const int64_t n_used = experts->ne[1];
++    if (n_used < 2 || n_used + 1 >= HTP_OP_MAX_INPUTS) return false;
++    if (experts->ne[2] != 1 || experts->ne[3] != 1 || !ggml_is_contiguous(experts)) return false;
++    if (weights->ne[0] != 1 || weights->ne[1] != n_used || weights->ne[2] != 1 || weights->ne[3] != 1) return false;
++    if (node->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++    if (ggml_node_get_use_count(graph, i) != n_used) return false;
++    // every use must be the row view e (one per row) with exactly one use of its own
++    bool seen[HTP_OP_MAX_INPUTS] = { false };
++    int  n_views = 0;
++    for (int j = i + 1; j < graph->n_nodes; j++) {
++        const ggml_tensor * v = graph->nodes[j];
++        if (v->op != GGML_OP_VIEW || v->view_src != node) continue;
++        if (v->ne[0] != experts->ne[0] || v->ne[1] != 1 || v->ne[2] != 1 || v->ne[3] != 1 || !ggml_is_contiguous(v)) return false;
++        if (v->view_offs % node->nb[1] != 0) return false;
++        const size_t row = v->view_offs / node->nb[1];
++        if (row >= (size_t) n_used || seen[row]) return false;
++        if (v->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++        if (ggml_node_get_use_count(graph, j) != 1) return false;
++        seen[row] = true;
++        n_views++;
++    }
++    return n_views == n_used;
++}
++
+ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
+     for (int i = 0; i < graph->n_nodes; i++) {
+         ggml_tensor * node = graph->nodes[i];
+-        ggml_hexagon_tensor_clear_flags(node, HTP_TENSOR_FUSEABLE);
++        ggml_hexagon_tensor_clear_flags(node, HTP_TENSOR_FUSEABLE | HTP_TENSOR_WSUM);
++        if (opt_moe_wsum && htp_wsum_tag_candidate(graph, i)) {
++            ggml_hexagon_tensor_set_flags(node, HTP_TENSOR_WSUM);
++        }
+ 
+         const ggml_op op = node->op;
+         if ((op == GGML_OP_RMS_NORM || op == GGML_OP_SCALE || op == GGML_OP_REPEAT ||
+@@ -642,12 +901,16 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
+ 
+     switch (cur.opcode) {
+         case HTP_OP_ADD:
+-            return (htp_fusion_enabled(HTP_FUSE_ALLREDUCE_ADD) && fuse_allreduce_add(sess, prev, cur)) ||
++            return (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_moe_wsum(sess, prev, cur))      ||
++                   (htp_fusion_enabled(HTP_FUSE_LAYER_BOUNDARY) && fuse_layer_boundary_extend(sess, prev, cur)) ||
++                   (htp_fusion_enabled(HTP_FUSE_ALLREDUCE_ADD) && fuse_allreduce_add(sess, prev, cur)) ||
+                    (htp_fusion_enabled(HTP_FUSE_MUL_MAT_ADD)   && fuse_mul_mat_add(sess, prev, cur))   ||
+                    (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL_ADD) && fuse_rms_norm_mul_add(sess, prev, cur)) ||
+                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)     && fuse_binary_nx(sess, prev, cur));
+         case HTP_OP_MUL:
+-            return (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_rms_norm_mul(sess, prev, cur))   ||
++            return (htp_fusion_enabled(HTP_FUSE_LAYER_BOUNDARY) && fuse_layer_boundary_start(sess, prev, cur))  ||
++                   (htp_fusion_enabled(HTP_FUSE_LAYER_BOUNDARY) && fuse_layer_boundary_extend(sess, prev, cur)) ||
++                   (htp_fusion_enabled(HTP_FUSE_RMS_NORM_MUL)   && fuse_rms_norm_mul(sess, prev, cur))   ||
+                    (htp_fusion_enabled(HTP_FUSE_UNARY_MUL_GLU)  && fuse_unary_mul_glu(sess, prev, cur))  ||
+                    (htp_fusion_enabled(HTP_FUSE_MUL_MUL_SCALAR) && fuse_mul_mul_scalar(sess, prev, cur)) ||
+                    (htp_fusion_enabled(HTP_FUSE_BINARY_NX)      && fuse_binary_nx(sess, prev, cur));
+@@ -656,6 +919,8 @@ bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_op
+             return htp_fusion_enabled(HTP_FUSE_BINARY_NX) && fuse_binary_nx(sess, prev, cur);
+         case HTP_OP_SCALE:
+             return htp_fusion_enabled(HTP_FUSE_RMS_NORM_SCALE) && fuse_rms_norm_scale(sess, prev, cur);
++        case HTP_OP_RMS_NORM:
++            return htp_fusion_enabled(HTP_FUSE_LAYER_BOUNDARY) && fuse_layer_boundary_extend(sess, prev, cur);
+         case HTP_OP_UNARY_SILU:
+             return htp_fusion_enabled(HTP_FUSE_SSM_CONV_SILU) && fuse_ssm_conv_silu(sess, prev, cur);
+         case HTP_OP_GET_ROWS:
+diff --git a/ggml/src/ggml-hexagon/htp-fusion.h b/ggml/src/ggml-hexagon/htp-fusion.h
+index e4f711c87..f500536c9 100644
+--- a/ggml/src/ggml-hexagon/htp-fusion.h
++++ b/ggml/src/ggml-hexagon/htp-fusion.h
+@@ -17,6 +17,7 @@ enum htp_fusion_flags {
+     HTP_FUSE_RMS_NORM_SCALE  = (1 << 11), // 2048
+     HTP_FUSE_SSM_CONV_SILU   = (1 << 12), // 4096
+     HTP_FUSE_RMS_NORM_MUL_ADD = (1 << 13), // 8192
++    HTP_FUSE_LAYER_BOUNDARY  = (1 << 14), // 16384 (also needs GGML_HEXAGON_LAYER_FOLD=1)
+ };
+ 
+ static inline bool htp_fusion_enabled(int flag) {
 diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
 index 2fbd419ac..386855fa1 100644
 --- a/ggml/src/ggml-hexagon/htp-kparams.cpp
@@ -754,6 +1121,34 @@ index 2fbd419ac..386855fa1 100644
      const uint32_t n_hvx_max     = htp_session_n_hvx(sess) > 0 ? htp_session_n_hvx(sess) : 4;
      const size_t   vtcm_budget   = htp_session_vtcm_size(sess) > 0 ? htp_session_vtcm_size(sess) : (8 * 1024 * 1024);
  
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.cpp b/ggml/src/ggml-hexagon/htp-opnode.cpp
+index 8dffedc4b..3e2261c10 100644
+--- a/ggml/src/ggml-hexagon/htp-opnode.cpp
++++ b/ggml/src/ggml-hexagon/htp-opnode.cpp
+@@ -18,6 +18,7 @@
+ #include "htp/roll-ops.h"
+ #include "htp/softmax-ops.h"
+ #include "htp/solve-tri-ops.h"
++#include "htp/layer-boundary-ops.h"
+ #include "htp/ssm-conv.h"
+ #include "htp/sum-rows-ops.h"
+ #include "htp/top-k-mask-ops.h"
+@@ -36,6 +37,7 @@ std::string htp_opnode::name() const {
+         case HTP_OP_HADAMARD:      return "MUL_MAT_HADAMARD";
+         case HTP_OP_MUL_MAT_NX:    return "MUL_MAT_NX";
+         case HTP_OP_MUL_MAT_ID_NX: return "MUL_MAT_ID_NX";
++        case HTP_OP_LAYER_BOUNDARY: return "LAYER_BOUNDARY";
+         case HTP_OP_ADD:
+         case HTP_OP_SUB:
+         case HTP_OP_MUL:
+@@ -43,6 +45,7 @@ std::string htp_opnode::name() const {
+             if (!fused.empty()) {
+                 const auto * kp = kparams<htp_binary_kernel_params>();
+                 if (kp->kernel_type != HTP_BINARY_KERNEL_SCALAR) {
++                    if (kp->src_scaled && opcode == HTP_OP_ADD) return "ADD_NXW";   // MoE weighted sum (MUL folded in)
+                     switch (opcode) {
+                         case HTP_OP_ADD: return "ADD_NX";
+                         case HTP_OP_SUB: return "SUB_NX";
 diff --git a/ggml/src/ggml-hexagon/htp-repack.cpp b/ggml/src/ggml-hexagon/htp-repack.cpp
 index d2e3df2cf..419696a03 100644
 --- a/ggml/src/ggml-hexagon/htp-repack.cpp
@@ -833,6 +1228,136 @@ index d2e3df2cf..419696a03 100644
              const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
              for (int row = 0; row < 32; row++) {
                  const int64_t r = ct * 32 + row;
+diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+index cf7c2f297..405b924eb 100644
+--- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+@@ -36,6 +36,7 @@ add_library(${HTP_LIB} SHARED
+     gather-rows.c
+     repeat-ops.c
+     ssm-conv.c
++    layer-boundary-ops.c
+     cumsum-ops.c
+     top-k-mask-ops.c
+     fill-ops.c
+diff --git a/ggml/src/ggml-hexagon/htp/binary-ops.c b/ggml/src/ggml-hexagon/htp/binary-ops.c
+index a5951556b..32132ead7 100644
+--- a/ggml/src/ggml-hexagon/htp/binary-ops.c
++++ b/ggml/src/ggml-hexagon/htp/binary-ops.c
+@@ -16,6 +16,7 @@
+ #include "hex-common.h"
+ #include "htp-trace.h"
+ #include "binary-ops.h"
++#include "moe-wsum-ops.h"
+ #include "htp-ctx.h"
+ #include "htp-ops.h"
+ #include "htp-tensor.h"
+@@ -879,6 +880,7 @@ struct binary_chunked_context {
+     compute_binary_chunked_t compute;
+     compute_binary_scalar_chunked_f32_t compute_scalar_f32;
+     compute_binary_scalar_chunked_f16_t compute_scalar_f16;
++    const float *            scales;   // non-NULL: weighted n-ary add (kparams->src_scaled), n_srcs fp32 scales in VTCM
+ };
+ 
+ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+@@ -958,6 +960,14 @@ static void binary_thread_chunked(const htp_thread_t * th, unsigned int nth, uns
+             } else {
+                 ctx->compute_scalar_f16(d_spad, s0_spad, ctx->scalar_f16, cur_elems);
+             }
++        } else if (ctx->scales) {
++            // weighted n-ary add: pop every input chunk first (same DMA order as below), then scale in place + add
++            uint8_t * s_spads[HTP_WSUM_MAX_SRCS];
++            s_spads[0] = s1_spad;
++            for (uint32_t s = 2; s < n_srcs; s++) {
++                s_spads[s - 1] = (uint8_t *) dma_queue_pop(dma_q).dst;
++            }
++            htp_wsum_chunk_f32(d_spad, s0_spad, s_spads, n_srcs, ctx->scales, cur_elems);
+         } else {
+             ctx->compute(d_spad, s0_spad, s1_spad, cur_elems);
+             for (uint32_t s = 2; s < n_srcs; s++) {
+@@ -1009,8 +1019,31 @@ static int execute_op_binary(struct htp_ops_context * octx) {
+     const size_t src1_row_size = src1->ne[0] * elem_size;
+     const size_t dst_row_size  = dst->ne[0]  * elem_size;
+ 
++    if (kparams->src_scaled && kparams->kernel_type != HTP_BINARY_KERNEL_CHUNKED) {
++        return HTP_STATUS_INVAL_PARAMS;   // the weighted n-ary add exists on the chunked path only
++    }
++
+     if (kparams->kernel_type == HTP_BINARY_KERNEL_CHUNKED) {
+         const bool is_scalar = kparams->is_scalar;
++        const bool scaled    = kparams->src_scaled;
++        const struct htp_tensor * wsrc = NULL;
++        if (scaled) {
++            // weights = src[n_srcs]: n_srcs fp32 values, F32 ADD only, no scalar broadcast, inputs must fit the pops above
++            if (is_scalar || octx->op != HTP_OP_ADD || src0_type != HTP_TYPE_F32 || n_srcs < 2 || n_srcs > HTP_WSUM_MAX_SRCS ||
++                n_srcs >= HTP_OP_MAX_INPUTS) {
++                return HTP_STATUS_INVAL_PARAMS;
++            }
++            wsrc = octx->src[n_srcs];
++            if (!wsrc || wsrc->type != HTP_TYPE_F32 || wsrc->ne[0] * wsrc->ne[1] * wsrc->ne[2] * wsrc->ne[3] < n_srcs ||
++                wsrc->nb[1] != sizeof(float) * wsrc->ne[0] || n_srcs * sizeof(float) > 128) {
++                return HTP_STATUS_INVAL_PARAMS;
++            }
++            for (uint32_t s = 1; s < n_srcs; s++) {
++                if (!octx->src[s] || octx->src[s]->type != HTP_TYPE_F32) {
++                    return HTP_STATUS_INVAL_PARAMS;
++                }
++            }
++        }
+ 
+         compute_binary_chunked_t compute = NULL;
+         compute_binary_scalar_chunked_f32_t compute_scalar_f32 = NULL;
+@@ -1106,6 +1139,18 @@ static int execute_op_binary(struct htp_ops_context * octx) {
+         const uint32_t n_hvx = (total_chunks >= 2) ? MIN(octx->n_hvx, total_chunks) : 1;
+         const uint32_t chunks_per_hvx = (total_chunks + n_hvx - 1) / n_hvx;
+ 
++        const float * scales = NULL;
++        if (scaled) {
++            if (vtcm_layout.src2_size < n_srcs * sizeof(float)) {
++                return HTP_STATUS_VTCM_TOO_SMALL;
++            }
++            uint8_t * vtcm_w = VTCM_LAYOUT_PTR(uint8_t, octx->ctx->vtcm_base, vtcm_layout.off_src2);
++            dma_queue * dma_q = octx->ctx->dma[0];
++            dma_queue_push(dma_q, dma_make_data(vtcm_w, wsrc->data), 128, 0, n_srcs * sizeof(float), 1);
++            dma_queue_pop(dma_q);
++            scales = (const float *) vtcm_w;
++        }
++
+         float scalar_f32 = 0.0f;
+         _Float16 scalar_f16 = 0;
+         if (is_scalar) {
+@@ -1137,6 +1182,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
+             .compute             = compute,
+             .compute_scalar_f32  = compute_scalar_f32,
+             .compute_scalar_f16  = compute_scalar_f16,
++            .scales              = scales,
+         };
+ 
+         work_queue_run(octx->ctx->hvx_queue, binary_thread_chunked, &cctx, n_hvx);
+diff --git a/ggml/src/ggml-hexagon/htp/binary-ops.h b/ggml/src/ggml-hexagon/htp/binary-ops.h
+index 6f849396c..89f7aa963 100644
+--- a/ggml/src/ggml-hexagon/htp/binary-ops.h
++++ b/ggml/src/ggml-hexagon/htp/binary-ops.h
+@@ -28,7 +28,8 @@ struct htp_binary_kernel_params {
+ 
+     uint8_t  n_srcs;
+     uint8_t  is_scalar;
+-    uint8_t  pad[2];
++    uint8_t  src_scaled;  // CHUNKED ADD only: src[n_srcs] holds n_srcs fp32 scales, input k is multiplied by scale k before the n-ary add (MoE weighted sum)
++    uint8_t  pad[1];
+ 
+     uint32_t n_hvx;
+     uint32_t rows_per_buffer;
+@@ -138,6 +139,9 @@ static inline void htp_binary_vtcm_layout_build(
+         VTCM_LAYOUT_ALLOC(off, off_src0, src0_total);
+         VTCM_LAYOUT_ALLOC(off, off_src1, src1_total);
+         VTCM_LAYOUT_ALLOC(off, off_dst,  dst_total);
++        // one 128-byte line for the per-input scales of a weighted n-ary add
++        L->src2_size = kparams->src_scaled ? 128 : 0;
++        VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_src2, 128, kparams->src_scaled);
+ 
+         if (off > vtcm_size) {
+             return;
 diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
 index 0280f99a4..109f4cb37 100644
 --- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
@@ -1469,13 +1994,46 @@ index aff1eb645..97529f235 100644
      VTCM_LAYOUT_ALLOC(off, off_state, L->bytes_per_hvx * n_hvx);
      L->total_bytes = off;
 diff --git a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
-index 590167492..57e3c5154 100644
+index 590167492..1979ce63b 100644
 --- a/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
 +++ b/ggml/src/ggml-hexagon/htp/hmx-mm-kernels-tiled.h
-@@ -110,21 +110,20 @@ static void dequantize_tiled_weight_to_fp16_task_q4_0(
-         v_lo3 = Q6_Vb_vsub_VbVb(v_lo3, i8);
-         v_hi3 = Q6_Vb_vsub_VbVb(v_hi3, i8);
+@@ -12,6 +12,13 @@ static const __fp16 iq4_nl_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
+     1,    0, 13,   0, 25,  0, 38,  0, 53,  0, 69,  0, 89,  0, 113, 0,
+ };
  
++
++// q4_0 dequantization LUT (P14): maps the 4-bit code q to fp16(q-8); same 64-halfword layout as iq4_nl_to_fp16_lut.
++static const __fp16 q4_0_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
++    -8, 0, -7, 0, -6, 0, -5, 0, -4, 0, -3, 0, -2, 0, -1, 0,
++    0,  0, 1,  0, 2,  0, 3,  0, 4,  0, 5,  0, 6,  0, 7,  0,
++};
++
+ // --- tiled format dequantizers ---
+ 
+ typedef struct tiled_dequantize_state tiled_dequantize_state_t;
+@@ -75,7 +82,7 @@ static void dequantize_tiled_weight_to_fp16_task_q4_0(
+         uint32_t start_tile, uint32_t end_tile) {
+ 
+     const HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
+-    const HVX_Vector i8 = Q6_Vb_vsplat_R(8);
++    const HVX_Vector vlut_cvt = hvx_vmem(q4_0_to_fp16_lut);
+ 
+     for (uint32_t t = start_tile; t < end_tile; t++) {
+         const uint8_t * tile_src = state->src + t * state->aligned_tile_size;
+@@ -100,52 +107,44 @@ static void dequantize_tiled_weight_to_fp16_task_q4_0(
+         HVX_Vector v_lo3 = Q6_V_vand_VV(vq3, mask_h4);
+         HVX_Vector v_hi3 = Q6_Vub_vlsr_VubR(vq3, 4);
+ 
+-        // Offsetting (-8)
+-        v_lo0 = Q6_Vb_vsub_VbVb(v_lo0, i8);
+-        v_hi0 = Q6_Vb_vsub_VbVb(v_hi0, i8);
+-        v_lo1 = Q6_Vb_vsub_VbVb(v_lo1, i8);
+-        v_hi1 = Q6_Vb_vsub_VbVb(v_hi1, i8);
+-        v_lo2 = Q6_Vb_vsub_VbVb(v_lo2, i8);
+-        v_hi2 = Q6_Vb_vsub_VbVb(v_hi2, i8);
+-        v_lo3 = Q6_Vb_vsub_VbVb(v_lo3, i8);
+-        v_hi3 = Q6_Vb_vsub_VbVb(v_hi3, i8);
+-
 -        // Shuffling
 -        HVX_VectorPair vp_shuf0 = Q6_W_vshuff_VVR(v_hi0, v_lo0, -1);
 -        HVX_VectorPair vp_shuf1 = Q6_W_vshuff_VVR(v_hi1, v_lo1, -1);
@@ -1495,7 +2053,10 @@ index 590167492..57e3c5154 100644
 +        // Sign-extending v_lo gives halfwords [row][k0 k1 k2 k3]; dealing the halfword pairs (words) of that pair puts
 +        // column pair cp 0 (k0,k1 of every row) in the low vector and cp 1 (k2,k3) in the high one, which is the
 +        // (row-major, k-pair interleaved) order the old byte shuffle produced. Same for v_hi (cp 2, 3).
-+#define HTP_Q4V2_PAIRS(v) ({ HVX_VectorPair p_ = Q6_Wh_vunpack_Vb(v); Q6_W_vdeal_VVR(Q6_V_hi_W(p_), Q6_V_lo_W(p_), -4); })
++        // P14: the pair LUT replaces sign-extend (-8) + int16->fp16 convert. Q6_Vb_vshuff_Vb puts the bytes in the order
++        // in which vlut16 emits its two result vectors, so the pair has the same lane order as Q6_Wh_vunpack_Vb (the
++        // stock iq4_nl task relies on the same identity); the word deal that follows is unchanged.
++#define HTP_Q4V2_PAIRS(v) ({ HVX_VectorPair p_ = Q6_Wh_vlut16_VbVhR(Q6_Vb_vshuff_Vb(v), vlut_cvt, 0); Q6_W_vdeal_VVR(Q6_V_hi_W(p_), Q6_V_lo_W(p_), -4); })
 +        HVX_VectorPair vp_int16_lo0 = HTP_Q4V2_PAIRS(v_lo0);
 +        HVX_VectorPair vp_int16_hi0 = HTP_Q4V2_PAIRS(v_hi0);
 +        HVX_VectorPair vp_int16_lo1 = HTP_Q4V2_PAIRS(v_lo1);
@@ -1507,7 +2068,47 @@ index 590167492..57e3c5154 100644
 +#undef HTP_Q4V2_PAIRS
  
          // Convert and scale multiplication
-         HVX_Vector v_grp0_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_lo0)), v_scale_duplicated));
+-        HVX_Vector v_grp0_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_lo0)), v_scale_duplicated));
+-        HVX_Vector v_grp0_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_lo0)), v_scale_duplicated));
+-        HVX_Vector v_grp0_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_hi0)), v_scale_duplicated));
+-        HVX_Vector v_grp0_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_hi0)), v_scale_duplicated));
+-
+-        HVX_Vector v_grp1_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_lo1)), v_scale_duplicated));
+-        HVX_Vector v_grp1_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_lo1)), v_scale_duplicated));
+-        HVX_Vector v_grp1_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_hi1)), v_scale_duplicated));
+-        HVX_Vector v_grp1_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_hi1)), v_scale_duplicated));
+-
+-        HVX_Vector v_grp2_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_lo2)), v_scale_duplicated));
+-        HVX_Vector v_grp2_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_lo2)), v_scale_duplicated));
+-        HVX_Vector v_grp2_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_hi2)), v_scale_duplicated));
+-        HVX_Vector v_grp2_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_hi2)), v_scale_duplicated));
+-
+-        HVX_Vector v_grp3_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_lo3)), v_scale_duplicated));
+-        HVX_Vector v_grp3_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_lo3)), v_scale_duplicated));
+-        HVX_Vector v_grp3_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(vp_int16_hi3)), v_scale_duplicated));
+-        HVX_Vector v_grp3_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(vp_int16_hi3)), v_scale_duplicated));
++        HVX_Vector v_grp0_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_lo0), v_scale_duplicated));
++        HVX_Vector v_grp0_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_lo0), v_scale_duplicated));
++        HVX_Vector v_grp0_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_hi0), v_scale_duplicated));
++        HVX_Vector v_grp0_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_hi0), v_scale_duplicated));
++
++        HVX_Vector v_grp1_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_lo1), v_scale_duplicated));
++        HVX_Vector v_grp1_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_lo1), v_scale_duplicated));
++        HVX_Vector v_grp1_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_hi1), v_scale_duplicated));
++        HVX_Vector v_grp1_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_hi1), v_scale_duplicated));
++
++        HVX_Vector v_grp2_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_lo2), v_scale_duplicated));
++        HVX_Vector v_grp2_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_lo2), v_scale_duplicated));
++        HVX_Vector v_grp2_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_hi2), v_scale_duplicated));
++        HVX_Vector v_grp2_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_hi2), v_scale_duplicated));
++
++        HVX_Vector v_grp3_0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_lo3), v_scale_duplicated));
++        HVX_Vector v_grp3_1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_lo3), v_scale_duplicated));
++        HVX_Vector v_grp3_2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp_int16_hi3), v_scale_duplicated));
++        HVX_Vector v_grp3_3 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp_int16_hi3), v_scale_duplicated));
+ 
+         hvx_vmem(dst_ptr +  0 * 64) = v_grp0_0;
+         hvx_vmem(dst_ptr +  1 * 64) = v_grp0_1;
 @@ -1404,6 +1403,49 @@ static void transfer_activation_row_pair_fp32_to_fp16_col_chunk(
      }
  }
@@ -1581,7 +2182,7 @@ index 721fa2162..aad6af68a 100644
  
      // Persistent DDR scratchpad for MUL_MAT_ID mappings
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
-index 7c4b97307..b7f40a729 100644
+index 7c4b97307..be7f8028c 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
 @@ -11,6 +11,16 @@ enum htp_status {
@@ -1601,6 +2202,22 @@ index 7c4b97307..b7f40a729 100644
  };
  
  // First set of values must match the ggml_type.
+@@ -123,6 +133,7 @@ enum htp_op_code {
+     HTP_OP_DSV4_HC_POST,
+     HTP_OP_TOP_K_MASK,
+     HTP_OP_LIGHTNING_INDEXER,
++    HTP_OP_LAYER_BOUNDARY,   // fused decode layer boundary: SIGMOID([1]) -> MUL -> ADD -> ADD -> RMS_NORM(+MUL), T = 1 (layer-boundary-ops.h)
+ 
+     HTP_OP_INVALID
+ };
+@@ -153,6 +164,7 @@ enum htp_tensor_flags {
+     HTP_TENSOR_TILED    = (1U << 1), // Tensor is in tiled format
+     HTP_TENSOR_FENCE    = (1U << 2), // Tensor is synchronization fence (explicitly managed)
+     HTP_TENSOR_FUSEABLE = (1U << 3), // Tensor can be fused (host-only)
++    HTP_TENSOR_WSUM     = (1U << 4), // MUL whose output is consumed only by its per-row views, one use each (MoE weighted sum, host-only)
+ };
+ 
+ enum htp_buf_flags {
 diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
 index 01c671679..082a3fbd2 100644
 --- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
@@ -1699,8 +2316,336 @@ index b0ca6ecf6..cd62dddaa 100644
          vq = Q6_Vb_vsub_VbVb(vq, Q6_Vb_vsplat_R(8));
  
          const HVX_Vector scales = hvx_vmem(tile + 512);
+diff --git a/ggml/src/ggml-hexagon/htp/layer-boundary-kernel.h b/ggml/src/ggml-hexagon/htp/layer-boundary-kernel.h
+new file mode 100644
+index 000000000..b33a0f5c9
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/layer-boundary-kernel.h
+@@ -0,0 +1,97 @@
++#pragma once
++
++// Decode (T = 1) FFN layer boundary of Qwen3.6-35B-A3B (llama.cpp src/models/qwen35moe.cpp build_layer_ffn + the next
++// layer's attn_norm):
++//
++//   shared_gate_s = SIGMOID(shared_gate[1])                 stock UNARY_SIGMOID, hvx_sigmoid_f32_aa on a 1-element row
++//   ffn_shexp_g   = MUL(ffn_shexp[n], shared_gate_s)        stock MUL, scalar path: hvx_mul_scalar_f32_aa
++//   ffn_out       = ADD(moe_out[n], ffn_shexp_g)            stock ADD_NX (host fuse_binary_nx merges the two ADDs):
++//   l_out         = ADD(ffn_out, ffn_residual[n])             compute(d, s0, s1) then compute(d, d, s2), hvx_add_f32_aaa
++//   attn_norm     = RMS_NORM_MUL(l_out, w[n], eps)          stock fused RMS_NORM+MUL: hvx_fast_rms_norm_mul_f32
++//
++// Four HTP dispatches become one. Every intermediate is written to VTCM scratch exactly where the stock graph had a
++// tensor boundary, by the stock row functions themselves, so each rounding point is the stock one (L-N-7). The memory
++// barriers keep the compiler from carrying a value across those boundaries in registers (L-N-8). Outputs: l_out (the
++// residual stream, consumed by the next layer and by the final norm) and attn_norm.
++//
++// All rows are 128-byte aligned VTCM chunks of n fp32; gate points at a 128-byte aligned line whose first float is
++// the gate logit (stock reads a full vector there too and stores one element); scratch holds n fp32; sig_scratch is one
++// 128-byte line. The stage variants below are the prefixes of the same sequence (layer-boundary-ops.h stage table):
++// the host folds the chain one op at a time, so a chain that stops early still runs exactly the stock ops it absorbed.
++
++#include <stdint.h>
++
++#include "hvx-utils.h"
++
++// stage 2: gated = MUL(shexp, SIGMOID(gate))
++static inline void htp_layer_boundary_stage2_f32(uint8_t * restrict gated,
++                                                 const uint8_t * restrict shexp,
++                                                 const uint8_t * restrict gate,
++                                                 uint8_t * restrict sig_scratch,
++                                                 uint32_t n) {
++    hvx_sigmoid_f32_aa(sig_scratch, gate, 1);                              // SIGMOID([1])
++    __asm__ volatile("" ::: "memory");
++    const float sig = *(const float *) sig_scratch;
++    hvx_mul_scalar_f32_aa(gated, shexp, sig, n);                            // MUL (scalar broadcast)
++    __asm__ volatile("" ::: "memory");
++}
++
++// stage 3: ffn_out = ADD(moe_out, gated)
++static inline void htp_layer_boundary_stage3_f32(uint8_t * restrict ffn_out,
++                                                 const uint8_t * restrict moe_out,
++                                                 const uint8_t * restrict shexp,
++                                                 const uint8_t * restrict gate,
++                                                 uint8_t * restrict scratch,
++                                                 uint8_t * restrict sig_scratch,
++                                                 uint32_t n) {
++    htp_layer_boundary_stage2_f32(scratch, shexp, gate, sig_scratch, n);
++    hvx_add_f32_aaa(ffn_out, moe_out, scratch, n);                          // ADD_NX: compute(d, s0, s1)
++    __asm__ volatile("" ::: "memory");
++}
++
++// stage 4: l_out = ADD(ffn_out, residual)
++static inline void htp_layer_boundary_stage4_f32(uint8_t * restrict resid_out,
++                                                 const uint8_t * restrict moe_out,
++                                                 const uint8_t * restrict shexp,
++                                                 const uint8_t * restrict residual,
++                                                 const uint8_t * restrict gate,
++                                                 uint8_t * restrict scratch,
++                                                 uint8_t * restrict sig_scratch,
++                                                 uint32_t n) {
++    htp_layer_boundary_stage3_f32(resid_out, moe_out, shexp, gate, scratch, sig_scratch, n);
++    hvx_add_f32_aaa(resid_out, resid_out, residual, n);                     // ADD_NX: compute(d, d, s2)
++    __asm__ volatile("" ::: "memory");
++}
++
++// stage 5: rms = RMS_NORM(l_out) (plain, no weight: stock hvx_fast_rms_norm_f32)
++static inline void htp_layer_boundary_stage5_f32(uint8_t * restrict resid_out,
++                                                 uint8_t * restrict rms_out,
++                                                 const uint8_t * restrict moe_out,
++                                                 const uint8_t * restrict shexp,
++                                                 const uint8_t * restrict residual,
++                                                 const uint8_t * restrict gate,
++                                                 uint8_t * restrict scratch,
++                                                 uint8_t * restrict sig_scratch,
++                                                 uint32_t n,
++                                                 float eps,
++                                                 float scale) {
++    htp_layer_boundary_stage4_f32(resid_out, moe_out, shexp, residual, gate, scratch, sig_scratch, n);
++    hvx_fast_rms_norm_f32(resid_out, rms_out, (int) n, eps, scale);         // RMS_NORM
++}
++
++// stage 6 (the full boundary): normed = RMS_NORM(l_out) * w (stock RMS_NORM+MUL)
++static inline void htp_layer_boundary_f32(uint8_t * restrict resid_out,
++                                          uint8_t * restrict normed_out,
++                                          const uint8_t * restrict moe_out,
++                                          const uint8_t * restrict shexp,
++                                          const uint8_t * restrict residual,
++                                          const uint8_t * restrict norm_w,
++                                          const uint8_t * restrict gate,
++                                          uint8_t * restrict scratch,
++                                          uint8_t * restrict sig_scratch,
++                                          uint32_t n,
++                                          float eps,
++                                          float scale) {
++    htp_layer_boundary_stage4_f32(resid_out, moe_out, shexp, residual, gate, scratch, sig_scratch, n);
++    hvx_fast_rms_norm_mul_f32(resid_out, norm_w, normed_out, (int) n, eps, scale);  // RMS_NORM+MUL
++}
+diff --git a/ggml/src/ggml-hexagon/htp/layer-boundary-ops.c b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.c
+new file mode 100644
+index 000000000..7819f8fe3
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.c
+@@ -0,0 +1,163 @@
++// Fused decode (T = 1) layer boundary: SIGMOID([1]) -> MUL -> ADD -> ADD -> RMS_NORM(+MUL) as one HTP op.
++// See layer-boundary-ops.h for the stage table and layer-boundary-kernel.h for the arithmetic (stock row kernels on
++// VTCM scratch, stock order). This file only validates, moves the rows DDR <-> VTCM and runs the kernel on one HVX thread.
++
++#pragma clang diagnostic ignored "-Wunused-function"
++#pragma clang diagnostic ignored "-Wunused-variable"
++
++#include <HAP_farf.h>
++#include <HAP_mem.h>
++#include <HAP_ps.h>
++#include <hexagon_protos.h>
++#include <hexagon_types.h>
++#include <qurt_thread.h>
++#include <string.h>
++
++#include "htp-ctx.h"
++#include "dma-queue.h"
++#include "htp-ops.h"
++#include "hvx-utils.h"
++#include "layer-boundary-ops.h"
++#include "layer-boundary-kernel.h"
++#include "work-queue.h"
++
++struct lb_task {
++    struct htp_ops_context * octx;
++    const struct htp_layer_boundary_kernel_params * kp;
++    int failed;
++};
++
++static bool lb_row_ok(const struct htp_tensor * t, uint32_t n) {
++    return t && t->type == HTP_TYPE_F32 && t->ne[0] == n && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1 &&
++           t->size >= n * sizeof(float) && t->data != 0 && (t->data & 127u) == 0;
++}
++
++static bool lb_overlap(const struct htp_tensor * a, const struct htp_tensor * b) {
++    return a && b && a->data < b->data + b->size && b->data < a->data + a->size;
++}
++
++static void lb_worker(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    (void) th; (void) nth; (void) ith;
++    struct lb_task * task = (struct lb_task *) data;
++    struct htp_ops_context * octx = task->octx;
++    const struct htp_layer_boundary_kernel_params * kp = task->kp;
++    const uint32_t n = kp->n, rb = kp->row_bytes, stages = kp->stages;
++
++    uint8_t * base    = (uint8_t *) octx->ctx->vtcm_base;
++    uint8_t * v_shexp = base + 0 * rb;
++    uint8_t * v_moe   = base + 1 * rb;
++    uint8_t * v_res   = base + 2 * rb;
++    uint8_t * v_w     = base + 3 * rb;
++    uint8_t * v_scr   = base + 4 * rb;
++    uint8_t * v_lout  = base + 5 * rb;
++    uint8_t * v_norm  = base + 6 * rb;
++    uint8_t * v_gate  = base + 7 * rb;               // one 128-byte line: lane 0 = gate logit
++    uint8_t * v_sig   = v_gate + HTP_LB_LINE;        // one 128-byte line: lane 0 = sigmoid(gate)
++
++    dma_queue * q = octx->ctx->dma[0];
++
++    // inputs: gate is one float read directly (the stock unary op reads a full vector from the same spot; only lane 0
++    // is ever used, so a splat of the value is lane-exact), the rows are DMA'd
++    const float gate = *(const volatile float *) (uintptr_t) octx->src[0]->data;
++    hvx_vmem(v_gate) = hvx_vec_splat_f32(gate);
++
++    uint32_t pushed = 0;
++    if (!dma_queue_push(q, dma_make_data(v_shexp, octx->src[1]->data), rb, rb, rb, 1)) { task->failed = 1; return; }
++    pushed++;
++    if (stages >= 3) { if (!dma_queue_push(q, dma_make_data(v_moe, octx->src[2]->data), rb, rb, rb, 1)) { task->failed = 1; return; } pushed++; }
++    if (stages >= 4) { if (!dma_queue_push(q, dma_make_data(v_res, octx->src[3]->data), rb, rb, rb, 1)) { task->failed = 1; return; } pushed++; }
++    if (stages >= 6) { if (!dma_queue_push(q, dma_make_data(v_w,   octx->src[4]->data), rb, rb, rb, 1)) { task->failed = 1; return; } pushed++; }
++    for (uint32_t i = 0; i < pushed; i++) dma_queue_pop(q);
++
++    // compute (stock row kernels, stock order; see layer-boundary-kernel.h)
++    uint8_t * stage_out = NULL;
++    switch (stages) {
++        case 2:
++            htp_layer_boundary_stage2_f32(v_scr, v_shexp, v_gate, v_sig, n);
++            stage_out = v_scr;
++            break;
++        case 3:
++            htp_layer_boundary_stage3_f32(v_lout, v_moe, v_shexp, v_gate, v_scr, v_sig, n);
++            stage_out = v_lout;
++            break;
++        case 4:
++            htp_layer_boundary_stage4_f32(v_lout, v_moe, v_shexp, v_res, v_gate, v_scr, v_sig, n);
++            stage_out = v_lout;
++            break;
++        case 5:
++            htp_layer_boundary_stage5_f32(v_lout, v_norm, v_moe, v_shexp, v_res, v_gate, v_scr, v_sig, n, kp->eps, kp->scale);
++            stage_out = v_lout;
++            break;
++        default:  // 6
++            htp_layer_boundary_f32(v_lout, v_norm, v_moe, v_shexp, v_res, v_w, v_gate, v_scr, v_sig, n, kp->eps, kp->scale);
++            stage_out = v_lout;
++            break;
++    }
++
++    // outputs
++    pushed = 0;
++    if (!dma_queue_push(q, dma_make_data(octx->dsts[0]->data, stage_out), rb, rb, rb, 1)) { task->failed = 1; return; }
++    pushed++;
++    if (stages >= 5) {
++        if (!dma_queue_push(q, dma_make_data(octx->dsts[1]->data, v_norm), rb, rb, rb, 1)) { task->failed = 1; return; }
++        pushed++;
++    }
++    for (uint32_t i = 0; i < pushed; i++) dma_queue_pop(q);
++}
++
++int op_layer_boundary(struct htp_ops_context * octx) {
++    const struct htp_layer_boundary_kernel_params * kp = (const struct htp_layer_boundary_kernel_params *) octx->kernel_params;
++    struct htp_context * ctx = octx->ctx;
++
++    if (ctx->mdev.count > 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const uint32_t n = kp->n, stages = kp->stages;
++    if (stages < HTP_LB_STAGE_MIN || stages > HTP_LB_STAGE_MAX || n == 0 || n > HTP_LB_MAX_N || (n * sizeof(float)) % 128 != 0 ||
++        kp->row_bytes != n * sizeof(float) || kp->n_hvx != 1 || kp->vtcm_size != htp_layer_boundary_vtcm_size(n)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (ctx->vtcm_size < kp->vtcm_size || !ctx->vtcm_base || ((uintptr_t) ctx->vtcm_base & 127u)) {
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++    if (!htp_ops_context_set_n_hvx(octx, 1)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++
++    // inputs
++    const struct htp_tensor * gate = octx->src[0];
++    if (!gate || gate->type != HTP_TYPE_F32 || gate->ne[0] != 1 || gate->ne[1] != 1 || gate->ne[2] != 1 || gate->ne[3] != 1 ||
++        gate->size < sizeof(float) || gate->data == 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const uint32_t n_in  = (stages >= 6) ? 5 : (stages >= 4) ? 4 : (stages >= 3) ? 3 : 2;
++    const uint32_t n_out = (stages >= 5) ? 2 : 1;
++    for (uint32_t i = 1; i < n_in; i++) {
++        if (!lb_row_ok(octx->src[i], n)) return HTP_STATUS_INVAL_PARAMS;
++    }
++    for (uint32_t i = n_in; i < HTP_OP_MAX_INPUTS; i++) {
++        if (octx->src[i]) return HTP_STATUS_INVAL_PARAMS;   // the host sent more inputs than the stage uses
++    }
++    for (uint32_t i = 0; i < n_out; i++) {
++        if (!lb_row_ok(octx->dsts[i], n)) return HTP_STATUS_INVAL_PARAMS;
++        if (octx->dsts[i]->flags & HTP_TENSOR_WEIGHT) return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (n_out == 2 && lb_overlap(octx->dsts[0], octx->dsts[1])) return HTP_STATUS_INVAL_PARAMS;
++    // every input is read into VTCM before any output is written, so an output may alias an input exactly (ggml-alloc
++    // in-place reuse) but must not partially overlap one
++    for (uint32_t o = 0; o < n_out; o++) {
++        for (uint32_t i = 0; i < n_in; i++) {
++            const struct htp_tensor * d = octx->dsts[o], * s = octx->src[i];
++            if (lb_overlap(d, s) && !(d->data == s->data && d->size == s->size)) return HTP_STATUS_INVAL_PARAMS;
++        }
++    }
++
++    struct lb_task task = { .octx = octx, .kp = kp, .failed = 0 };
++    work_queue_run(ctx->hvx_queue, lb_worker, &task, 1);
++    if (task.failed) {
++        return HTP_STATUS_INTERNAL_ERR;
++    }
++
++    FARF(HIGH, "layer-boundary: n %u stages %u\n", n, stages);
++    return HTP_STATUS_OK;
++}
+diff --git a/ggml/src/ggml-hexagon/htp/layer-boundary-ops.h b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.h
+new file mode 100644
+index 000000000..4a2b64e4a
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/layer-boundary-ops.h
+@@ -0,0 +1,50 @@
++#ifndef HTP_LAYER_BOUNDARY_OPS_H
++#define HTP_LAYER_BOUNDARY_OPS_H
++
++// Fused decode (T = 1) layer boundary, shared host/DSP definitions. The op is built up by htp-fusion.cpp
++// (fuse_layer_boundary) one stage at a time, so every stage count is a complete, exact op:
++//
++//   stage 2: gated   = MUL(shexp, SIGMOID(gate[1]))                       inputs {gate, shexp}            outputs {gated}
++//   stage 3: ffn_out = ADD(moe_out, gated)                                 + moe_out                        {ffn_out}
++//   stage 4: l_out   = ADD(ffn_out, residual)                              + residual                       {l_out}
++//   stage 5: rms     = RMS_NORM(l_out, eps)                                                                 {l_out, rms}
++//   stage 6: normed  = RMS_NORM(l_out, eps) * w   (stock RMS_NORM+MUL)     + w                              {l_out, normed}
++//
++// The DSP runs the stock row kernels in the stock order on VTCM scratch (layer-boundary-kernel.h), so the fp32 words
++// equal the separate stock ops. Decode only: every tensor is one row of n fp32 (ne[1..3] == 1).
++
++#include <stdint.h>
++
++#include "hex-common.h"
++#include "htp-ops.h"
++
++#define HTP_LB_STAGE_MIN   2
++#define HTP_LB_STAGE_MAX   6
++#define HTP_LB_MAX_N       16384   // fp32 elements per row; 7 rows + 2 lines of VTCM
++#define HTP_LB_LINE        128
++
++struct htp_layer_boundary_kernel_params {
++    uint32_t n;          // elements per row (ne[0]); n * 4 is a multiple of 128
++    uint32_t stages;     // HTP_LB_STAGE_MIN .. HTP_LB_STAGE_MAX
++    uint32_t row_bytes;  // n * sizeof(float)
++    uint32_t vtcm_size;  // 7 * row_bytes + 2 * HTP_LB_LINE
++    uint32_t n_hvx;      // always 1 (one row of work)
++    float    eps;        // RMS_NORM epsilon (stages >= 5)
++    float    scale;      // RMS_NORM scale (always 0 here: a following SCALE is not folded)
++    uint32_t reserved;
++};
++
++#if defined(__cplusplus)
++static_assert(sizeof(struct htp_layer_boundary_kernel_params) <= 128, "htp_layer_boundary_kernel_params too large");
++#else
++_Static_assert(sizeof(struct htp_layer_boundary_kernel_params) <= 128, "htp_layer_boundary_kernel_params too large");
++#endif
++
++static inline uint32_t htp_layer_boundary_vtcm_size(uint32_t n) {
++    return 7u * n * (uint32_t) sizeof(float) + 2u * HTP_LB_LINE;
++}
++
++struct htp_ops_context;
++int op_layer_boundary(struct htp_ops_context * octx);
++
++#endif // HTP_LAYER_BOUNDARY_OPS_H
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index ad457d1a6..19d1009d8 100644
+index ad457d1a6..f5059fc14 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
 @@ -16,6 +16,8 @@
@@ -1735,7 +2680,17 @@ index ad457d1a6..19d1009d8 100644
          ctx->main_thread = 0;
      }
  
-@@ -1088,14 +1095,14 @@ static int execute_op(struct htp_ops_context * octx) {
+@@ -1071,6 +1078,9 @@ static int execute_op(struct htp_ops_context * octx) {
+         case HTP_OP_GATED_DELTA_NET:
+             return op_gated_delta_net(octx);
+ 
++        case HTP_OP_LAYER_BOUNDARY:
++            return op_layer_boundary(octx);
++
+         case HTP_OP_LIGHTNING_INDEXER:
+             return op_lightning_indexer(octx);
+ 
+@@ -1088,14 +1098,14 @@ static int execute_op(struct htp_ops_context * octx) {
      return HTP_STATUS_NO_SUPPORT;
  }
  
@@ -1752,7 +2707,7 @@ index ad457d1a6..19d1009d8 100644
              return true;
          }
      }
-@@ -1141,8 +1148,45 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+@@ -1141,8 +1151,45 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
      return false;
  }
  
@@ -1800,7 +2755,7 @@ index ad457d1a6..19d1009d8 100644
      uint32_t b_reuse = 0; // buf reuse count
  
      uint64_t m_vmem  = 0; // mapped vmem
-@@ -1159,7 +1203,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1159,7 +1206,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
          FARF(HIGH, "prep-buf #%u : pass0 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
      }
  
@@ -1809,7 +2764,7 @@ index ad457d1a6..19d1009d8 100644
  
      // See how much vmem we have mmaped right now
      for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
-@@ -1174,7 +1218,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1174,7 +1221,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
      if ((m_vmem + e_vmem) > ctx->max_vmem) {
          // Drop unused mappings
          for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
@@ -1818,7 +2773,7 @@ index ad457d1a6..19d1009d8 100644
              if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
                  drop_mmap(ctx, ctx->mmap + i);
              }
-@@ -1192,6 +1236,11 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1192,6 +1239,11 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
          FARF(HIGH, "prep-buf #%u : pass1 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
      }
  
@@ -1830,7 +2785,7 @@ index ad457d1a6..19d1009d8 100644
      if (!mmap_ok) {
          // Attempt defragmentation: drop 32-bit mappings and remap (pass 2)
          FARF(HIGH, "prep-bufs : dropping 32-bit mappings to defragment address space");
-@@ -1213,6 +1262,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+@@ -1213,6 +1265,7 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
              FARF(HIGH, "prep-buf #%u : pass2 fd %u base 0x%llx size %llu flags 0x%x", i, b->fd, (unsigned long long) b->base, (unsigned long long) b->size, b->flags);
          }
      }
@@ -1838,7 +2793,7 @@ index ad457d1a6..19d1009d8 100644
  }
  
  static void prep_tensor(struct htp_context *ctx, struct htp_buf_desc *bufs, struct htp_tensor *tens, uint32_t idx, struct htp_tensor *t) {
-@@ -1341,9 +1391,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+@@ -1341,9 +1394,8 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
      memset(ctx->dirty_ranges, 0, sizeof(ctx->dirty_ranges));
      htp_trace_event_stop(&ctx->trace[0], HTP_TRACE_EVT_L2FLUSH, 0);
  
@@ -1850,7 +2805,7 @@ index ad457d1a6..19d1009d8 100644
  
      prep_tensors(ctx, bufs, tens, n_tens);
  
-@@ -1426,6 +1475,23 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+@@ -1426,6 +1478,23 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
  #define DSPQUEUE_POLL_TIMEOUT_USEC 100
  #define DSPQUEUE_POLL_COUNT        100
  
@@ -1874,7 +2829,7 @@ index ad457d1a6..19d1009d8 100644
  static void process_ops(struct htp_context * ctx) {
      dspqueue_t queue = ctx->dsp_queue;
      int err;
-@@ -1434,37 +1500,91 @@ static void process_ops(struct htp_context * ctx) {
+@@ -1434,37 +1503,91 @@ static void process_ops(struct htp_context * ctx) {
  
      vtcm_acquire(ctx);
  
@@ -2930,6 +3885,50 @@ index 0c16fe7b8..f1fdddb08 100644
  
      int32_t  m_chunk;            // Row chunk size (M chunk)
      int32_t  n_chunk;            // Col chunk size (N chunk)
+diff --git a/ggml/src/ggml-hexagon/htp/moe-wsum-ops.h b/ggml/src/ggml-hexagon/htp/moe-wsum-ops.h
+new file mode 100644
+index 000000000..6d411bc43
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/moe-wsum-ops.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++// MoE expert weighted sum (decode, T = 1) on the binary n-ary (NX) path.
++//
++// Stock graph (llama-graph.cpp build_moe_ffn): experts = MUL(experts[n_embd, n_used, 1], weights[1, n_used, 1]) on the
++// binary scalar path (hvx_mul_scalar_f32_aa per expert row), then the 7 ADDs of the row views, which the host already
++// merges into one ADD_NX: compute(d, s0, s1), then compute(d, d, s_k) for k = 2..n_srcs-1, left to right, with
++// compute = hvx_add_f32 (hvx_add_f32_aaa on aligned VTCM chunks).
++//
++// Fused: the host drops the MUL node and hands the NX add the un-weighted expert rows plus the weights as the last
++// input (kparams->src_scaled). Each input chunk is scaled IN PLACE in VTCM with the stock scalar-mul leaf before the
++// unchanged add sequence, so every rounding point of the stock graph (one qf32 op, one fp32 store per element and op)
++// is kept: the fp32 words are identical (L-N-7). Doing the multiply in VTCM rather than in registers is what keeps the
++// rounding: in registers the compiler folds Vsf_equals_Vqf32 + Vqf32_vadd_VsfVsf into a qf32 add (1-2 ULP differences
++// in ~13% of the words in the simulator, 2026-12-09).
++
++#include <stdint.h>
++
++#include "hvx-arith.h"
++
++#define HTP_WSUM_MAX_SRCS 16
++
++// dst, s0 and srcs[k-1] (k = 1..n_srcs-1) are 128-byte aligned VTCM chunks of n fp32 elements; srcs[] chunks and s0 are
++// overwritten with their scaled values (they are DMA copies). scales has n_srcs fp32 values.
++static inline void htp_wsum_chunk_f32(uint8_t * restrict dst,
++                                      uint8_t * restrict s0,
++                                      uint8_t * const * srcs,
++                                      uint32_t n_srcs,
++                                      const float * scales,
++                                      uint32_t n) {
++    hvx_mul_scalar_f32(s0, s0, scales[0], n);                     // p_0 = sf(x_0 * w_0)   (stock MUL, scalar path)
++    hvx_mul_scalar_f32(srcs[0], srcs[0], scales[1], n);           // p_1
++    hvx_add_f32(dst, s0, srcs[0], n);                             // acc = sf(p_0 + p_1)   (stock ADD_NX, first compute)
++    for (uint32_t k = 2; k < n_srcs; k++) {
++        hvx_mul_scalar_f32(srcs[k - 1], srcs[k - 1], scales[k], n); // p_k
++        hvx_add_f32(dst, dst, srcs[k - 1], n);                    // acc = sf(acc + p_k)   (stock ADD_NX, k-th compute)
++    }
++}
 diff --git a/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp b/ggml/src/ggml-hexagon/htp/qedge_prefill4/LICENSE.llama.cpp
 new file mode 100644
 index 000000000..e7dca554b
