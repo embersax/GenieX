@@ -1,0 +1,59 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index c38d000..4f2f4b1 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -133,6 +133,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
+ size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
+ 
+ int    opt_mm_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
++int    opt_mmid_pf       = 0; // MUL_MAT_ID HVX prefetch-ring cap when act rows > HTP_MM_HMX_MIN_NROWS (0 = stock: 2 slots)
+ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
+ int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
+ int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+@@ -3464,6 +3465,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
+     const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
+     const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
++    const char * str_mmid_pf   = getenv("GGML_HEXAGON_MMID_PF");
+     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
+     const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
+     const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
+@@ -3531,6 +3533,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
+     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
+     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
++    opt_mmid_pf   = str_mmid_pf   ? atoi(str_mmid_pf)                     : opt_mmid_pf;
+     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
+     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
+     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
+diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+index 4e9e544..d913a20 100644
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -21,6 +21,7 @@ extern size_t opt_mbuf_static;
+ extern size_t opt_mbuf_total;
+ 
+ extern int    opt_mm_select;
++extern int    opt_mmid_pf;    // GGML_HEXAGON_MMID_PF: MUL_MAT_ID prefetch-ring cap for > HTP_MM_HMX_MIN_NROWS activation rows (0 = stock cap 2)
+ extern int    opt_fa_select;
+ extern int    opt_fa_split;
+ extern int    opt_li_select;
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 2fbd419..46cf9d0 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -786,6 +786,14 @@ static void htp_kparams_solve_hvx_mm(
+ 
+             struct htp_mm_hvx_vtcm_layout L;
+             uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
++            if (src1_nrows > HTP_MM_HMX_MIN_NROWS && opt_mmid_pf > 2) {
++                // GGML_HEXAGON_MMID_PF: deeper weight-DMA ring for the decode MoE down projection (n_expert_used rows);
++                // largest power of two <= the knob and <= HTP_MM_MAX_PREFETCH, then VTCM-fitted by the loop below.
++                max_prefetch = 2;
++                while (max_prefetch * 2 <= (uint32_t) opt_mmid_pf && max_prefetch * 2 <= HTP_MM_MAX_PREFETCH) {
++                    max_prefetch *= 2;
++                }
++            }
+             uint32_t best_n_prefetch = 2;
+             for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
+                 htp_mm_hvx_vtcm_layout_build(
