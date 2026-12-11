@@ -1,0 +1,288 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index c38d000..61085de 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -133,6 +133,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
+ size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
+ 
+ int    opt_mm_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
++int    opt_mmid_prep     = 0; // HMX MUL_MAT_ID(_NX): 1 = NX activation converted once per expert, 2 = early / cross-expert weight DMA; 0 = stock
+ int    opt_fa_select     = 2; // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU (unsupported)
+ int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
+ int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+@@ -3464,6 +3465,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
+     const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
+     const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
++    const char * str_mmid_prep = getenv("GGML_HEXAGON_MMID_PREP");
+     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
+     const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
+     const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
+@@ -3531,6 +3533,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
+     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
+     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
++    opt_mmid_prep = str_mmid_prep ? atoi(str_mmid_prep)                   : opt_mmid_prep;
+     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
+     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
+     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
+diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+index 4e9e544..d81cc9e 100644
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -21,6 +21,7 @@ extern size_t opt_mbuf_static;
+ extern size_t opt_mbuf_total;
+ 
+ extern int    opt_mm_select;
++extern int    opt_mmid_prep;  // GGML_HEXAGON_MMID_PREP bits for the HMX MUL_MAT_ID(_NX) path (0 = stock)
+ extern int    opt_fa_select;
+ extern int    opt_fa_split;
+ extern int    opt_li_select;
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 2fbd419..7ad33c0 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -738,6 +738,7 @@ static bool htp_kparams_solve_hmx_mm(
+     kparams->div_ne00_padded    = init_fastdiv_values(ne00_padded);
+     kparams->vtcm_bias_size     = (int32_t) src2_size;
+     kparams->kernel_type        = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_BATCHED : HTP_MM_KERNEL_HMX_2D;
++    kparams->mmid_prep          = is_matmul_id ? (uint8_t) (opt_mmid_prep & 3) : 0;
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+index fb15310..8aa1199 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -3474,6 +3474,12 @@ static void transfer_output_chunk_scattered_threaded(
+     work_queue_run(ctx->hvx_queue, transfer_output_chunk_scattered_worker_fn, &state, actual_hvx);
+ }
+ 
++// GGML_HEXAGON_MMID_PREP (kparams->mmid_prep bits) and the per-call state the HMX MUL_MAT_ID(_NX) callers pass down
++#define HMX_MMID_PREP_ACT_REUSE    1   // kparams bit: NX gate/up of one expert share one f32 -> fp16 activation conversion
++#define HMX_MMID_PREP_W_PREFETCH   2   // kparams bit: the next (expert, weight) weight DMA starts right after this dequant
++#define HMX_MMID_PREP_ACT_VALID    1   // call flag: vtcm_f16_act already holds this call's activation rows
++#define HMX_MMID_PREP_W_PREFETCHED 2   // call flag: this call's weight is in flight into vtcm_base (pushed by the previous call)
++
+ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+                                          dma_queue *weight_dma,
+                                          float *restrict dst,
+@@ -3493,19 +3499,30 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+                                          int mapping_stride,
+                                          int m_start,
+                                          int m_end,
+-                                         int n_hvx) {
++                                         int n_hvx,
++                                         int prep_in,             // HMX_MMID_PREP_* of this call (0 = stock behaviour)
++                                         dma_addr_t next_weight,  // != 0: prefetch the next call's weight after dequant
++                                         int * act_valid_out) {   // != NULL: set to 1 when vtcm_f16_act holds this call's activation on return
+     struct htp_thread_trace * tr = &ctx->trace[0];
+     htp_trace_event_start(tr, HTP_TRACE_EVT_INIT, 0);
+ 
++    // GGML_HEXAGON_MMID_PREP (data movement only; every VTCM byte the HMX and the dequantizer read is the stock one):
++    // a weight DMA pushed by the previous call (HMX_MMID_PREP_W_PREFETCHED) is in flight into vtcm_base. It is consumed in
++    // place of this call's first weight push when the plan matches, otherwise waited for before any VTCM write.
++    if (act_valid_out) *act_valid_out = 0;
++    int w_prefetched = (prep_in & HMX_MMID_PREP_W_PREFETCHED) ? 1 : 0;
++#define HMX_MMID_DRAIN_PREFETCH() do { if (w_prefetched) { dma_queue_pop(weight_dma); w_prefetched = 0; } } while (0)
++
+     const int cne1 = m;
+     const int m_core = m_end - m_start;
+     const int m_core_padded = hex_align_up(m_core > 0 ? m_core : 1, 32);
+ 
+-    if (k % 32 != 0 || n % 32 != 0) { return -1; }
+-    if (!hex_is_aligned(dst, VLEN) || !hex_is_aligned(activation, VLEN)) { return -1; }
++    if (k % 32 != 0 || n % 32 != 0) { HMX_MMID_DRAIN_PREFETCH(); return -1; }
++    if (!hex_is_aligned(dst, VLEN) || !hex_is_aligned(activation, VLEN)) { HMX_MMID_DRAIN_PREFETCH(); return -1; }
+ 
+     size_t row_stride = htp_tensor_get_row_size(weight_type, k);
+     if (row_stride == 0) {
++        HMX_MMID_DRAIN_PREFETCH();
+         return -1;
+     }
+ 
+@@ -3538,6 +3555,7 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+                            /*m_block_cost=*/(size_t) n * HTP_MM_HMX_COST_W_DEQUANT,
+                            /*n_block_cost=*/(size_t) m_core_padded * HTP_MM_HMX_COST_A_CONVERT, &m_chunk_n_rows, &n_chunk_n_cols, &vtcm_used)) {
+         FARF(ERROR, "hmx-mm-id-2d: VTCM too small : m %d k %d n %d budget %zu", m_core_padded, k, n, vtcm_budget);
++        HMX_MMID_DRAIN_PREFETCH();
+         return -1;
+     }
+ 
+@@ -3557,9 +3575,20 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+     vtcm_used = vtcm_ptr - (uint8_t *) ctx->vtcm_base;
+     if (vtcm_used > vtcm_budget) {
+         FARF(ERROR, "hmx-mm-id-2d: VTCM overflow: used %zu budget %zu", vtcm_used, vtcm_budget);
++        HMX_MMID_DRAIN_PREFETCH();
+         return -1;
+     }
+ 
++    const int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
++    // one weight chunk (the whole [n x k] weight fits the weight area at vtcm_base) and a dequantizer (the raw buffer is
++    // free once the dequant returns): the prefetched bytes are exactly what the A0 push below would have copied.
++    const bool w_single  = (n_chunk_cnt == 1) && (dequant_worker_fn != NULL) && (vtcm_weight == (__fp16 *) ctx->vtcm_base);
++    const bool act_single = ((size_t) (m_end - m_start) <= m_chunk_n_rows);
++    if (!w_single) {
++        HMX_MMID_DRAIN_PREFETCH();   // layout differs: wait before this call writes VTCM
++    }
++    const bool skip_act = (prep_in & HMX_MMID_PREP_ACT_VALID) && act_single;
++
+     hmx_init_column_scales(vtcm_scales, Q6_V_vsplat_R(0x3c00));
+ 
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_INIT, 0);
+@@ -3567,18 +3596,21 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+     hmx_matmul_job_t job;
+     void *vtcm_raw_bufs[2] = { vtcm_weight, dequant_worker_fn ? vtcm_weight : vtcm_scratch0 };
+     void *vtcm_weight_bufs[2] = { dequant_worker_fn ? vtcm_scratch0 : vtcm_weight, vtcm_scratch0 };
+-    const int n_chunk_cnt = hmx_ceil_div(n, n_chunk_n_cols);
+ 
+     for (size_t mr = (size_t) m_start; mr < (size_t) m_end; mr += m_chunk_n_rows) {
+         const size_t n_rows = hex_smin((size_t) m_end - mr, m_chunk_n_rows);
+         const size_t n_row_tiles = hmx_ceil_div(n_rows, HTP_MM_HMX_TILE_N_ROWS);
+ 
+-        transfer_activation_chunk_gathered_threaded(
+-            ctx, vtcm_f16_act, activation, (int) mr, (int) n_rows, k,
+-            matrix_rows, cur_a, mapping_stride, ne11, act_nb1, act_nb2, cne1, n_hvx, k_valid);
++        if (!skip_act) {
++            transfer_activation_chunk_gathered_threaded(
++                ctx, vtcm_f16_act, activation, (int) mr, (int) n_rows, k,
++                matrix_rows, cur_a, mapping_stride, ne11, act_nb1, act_nb2, cne1, n_hvx, k_valid);
++        }
+ 
+-        // A0: Pre-fetch the first weight chunk (nc = 0)
+-        if (n > 0) {
++        // A0: Pre-fetch the first weight chunk (nc = 0); already in flight when the previous call prefetched it
++        if (w_prefetched) {
++            w_prefetched = 0;
++        } else if (n > 0) {
+             const size_t n_cols = hex_smin((size_t) n, n_chunk_n_cols);
+             const uint32_t height = is_tiled ? hmx_ceil_div(n_cols, 32) * n_weight_tiles : n_cols;
+             dma_queue_push(weight_dma, dma_make_data(vtcm_raw_bufs[0], weight),
+@@ -3607,6 +3639,12 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+                 const uint32_t height_next = is_tiled ? hmx_ceil_div(n_cols_next, 32) * n_weight_tiles : n_cols_next;
+                 dma_queue_push(weight_dma, dma_make_data(vtcm_raw_bufs[(i + 1) % 2], weight + nc_next * weight_stride),
+                                dma_dst_stride, dma_src_stride, dma_width_bytes, height_next);
++            } else if (next_weight && w_single && mr + m_chunk_n_rows >= (size_t) m_end) {
++                // MMID_PREP weight prefetch: the raw buffer (vtcm_base) is free after the last dequant of this call; start
++                // the next call's A0 copy (same weight shape, same strides, same destination) under this HMX + scatter.
++                const uint32_t height_all = is_tiled ? hmx_ceil_div((size_t) n, 32) * n_weight_tiles : (uint32_t) n;
++                dma_queue_push(weight_dma, dma_make_data(vtcm_raw_bufs[0], next_weight),
++                               dma_dst_stride, dma_src_stride, dma_width_bytes, height_all);
+             }
+ 
+             // C: HMX Compute (Queue-based)
+@@ -3621,6 +3659,8 @@ static int hmx_mm_id_2d_f32(struct htp_context *ctx,
+         }
+     }
+ 
++    if (act_valid_out) *act_valid_out = act_single ? 1 : 0;
++#undef HMX_MMID_DRAIN_PREFETCH
+     return 0;
+ }
+ 
+@@ -3779,6 +3819,10 @@ static int hmx_mm_op_matmul_id(
+     }
+     const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
+ 
++    // MMID_PREP weight prefetch: single device only (the next executed expert is then simply the next non-empty one)
++    const int w_prefetch = (kparams->mmid_prep & HMX_MMID_PREP_W_PREFETCH) && !mdev_split && octx->ctx->mdev.count <= 1;
++    int prep_flags = 0;
++
+     uint32_t target_dev = 0;
+     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
+         const int32_t cne1 = matrix_row_counts[cur_a];
+@@ -3800,6 +3844,13 @@ static int hmx_mm_op_matmul_id(
+         }
+         if (m_start >= m_end) continue;
+ 
++        dma_addr_t next_w = 0;
++        if (w_prefetch) {
++            for (uint32_t na = cur_a + 1; na < (uint32_t) n_as; ++na) {
++                if (matrix_row_counts[na] > 0) { next_w = src0->data + na * nb02; break; }
++            }
++        }
++
+         int ret = hmx_mm_id_2d_f32(octx->ctx, octx->ctx->dma[0], (float*) dst->data, (float*) act->data,
+                                    src0->data + cur_a * nb02,
+                                    cne1, ne00, ne01,
+@@ -3810,7 +3861,9 @@ static int hmx_mm_op_matmul_id(
+                                    (int) src0->nb[1], (int) src0->type,
+                                    kparams->tile_size, kparams->aligned_tile_size,
+                                    matrix_rows, cur_a, mmctx->mapping_stride,
+-                                   m_start, m_end, (int) octx->n_hvx);
++                                   m_start, m_end, (int) octx->n_hvx,
++                                   prep_flags, next_w, NULL);
++        prep_flags = next_w ? HMX_MMID_PREP_W_PREFETCHED : 0;
+         if (ret != 0) {
+             FARF(ERROR, "HMX matmul failed for expert %u, error %d\n", cur_a, ret);
+             return HTP_STATUS_NO_SUPPORT;
+@@ -3938,6 +3991,20 @@ static int hmx_mm_op_matmul_id_nx(
+     }
+     const bool expert_split = mdev_split && (n_active >= octx->ctx->mdev.count);
+ 
++    // MMID_PREP: only for weights of one shape (same plan and VTCM layout in every call) on a single device
++    bool uniform = true;
++    for (uint32_t p = 0; p < n_weights; ++p) {
++        const struct htp_tensor * w = octx->src[p];
++        if (!w || !octx->dsts[p] || w->type != src0->type || w->ne[0] != src0->ne[0] || w->ne[1] != src0->ne[1] ||
++            w->nb[1] != src0->nb[1] || w->nb[2] != src0->nb[2]) {
++            uniform = false;
++        }
++    }
++    const bool single_dev = !mdev_split && octx->ctx->mdev.count <= 1;
++    const int  act_reuse  = (kparams->mmid_prep & HMX_MMID_PREP_ACT_REUSE) && uniform;
++    const int  w_prefetch = (kparams->mmid_prep & HMX_MMID_PREP_W_PREFETCH) && uniform && single_dev;
++    int prep_w = 0;   // HMX_MMID_PREP_W_PREFETCHED for the next call
++
+     uint32_t target_dev = 0;
+     for (uint32_t cur_a = 0; cur_a < (uint32_t) n_as; ++cur_a) {
+         const int32_t cne1 = matrix_row_counts[cur_a];
+@@ -3959,11 +4026,24 @@ static int hmx_mm_op_matmul_id_nx(
+         }
+         if (m_start >= m_end) continue;
+ 
++        int act_valid = 0;   // vtcm_f16_act holds this expert's activation (set by the previous weight's call)
+         for (uint32_t p = 0; p < n_weights; ++p) {
+             const struct htp_tensor * restrict src_w = octx->src[p];
+             const struct htp_tensor * restrict dst   = octx->dsts[p];
+             if (!src_w || !dst) continue;
+ 
++            dma_addr_t next_w = 0;
++            if (w_prefetch) {
++                if (p + 1 < n_weights) {
++                    next_w = octx->src[p + 1]->data + cur_a * octx->src[p + 1]->nb[2];
++                } else {
++                    for (uint32_t na = cur_a + 1; na < (uint32_t) n_as; ++na) {
++                        if (matrix_row_counts[na] > 0) { next_w = octx->src[0]->data + na * octx->src[0]->nb[2]; break; }
++                    }
++                }
++            }
++            const int prep_in = prep_w | ((act_reuse && act_valid) ? HMX_MMID_PREP_ACT_VALID : 0);
++
+             int ret = hmx_mm_id_2d_f32(octx->ctx, octx->ctx->dma[0], (float*) dst->data, (float*) act->data,
+                                        src_w->data + cur_a * src_w->nb[2],
+                                        cne1, src_w->ne[0], src_w->ne[1],
+@@ -3974,7 +4054,9 @@ static int hmx_mm_op_matmul_id_nx(
+                                        (int) src_w->nb[1], (int) src_w->type,
+                                        kparams->tile_size, kparams->aligned_tile_size,
+                                        matrix_rows, cur_a, mmctx->mapping_stride,
+-                                       m_start, m_end, (int) octx->n_hvx);
++                                       m_start, m_end, (int) octx->n_hvx,
++                                       prep_in, next_w, act_reuse ? &act_valid : NULL);
++            prep_w = next_w ? HMX_MMID_PREP_W_PREFETCHED : 0;
+             if (ret != 0) {
+                 FARF(ERROR, "HMX matmul ID NX failed for expert %u weight %u, error %d\n", cur_a, p, ret);
+                 return HTP_STATUS_NO_SUPPORT;
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+index 0c16fe7..010fc45 100644
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -61,7 +61,7 @@ enum htp_mm_kernel_type {
+ struct htp_mm_kernel_params {
+     uint8_t  kernel_type;        // enum htp_mm_kernel_type
+     uint8_t  pipeline;           // 1 = pipelined execution, 0 = standard
+-    uint8_t  unused;             // reserved
++    uint8_t  mmid_prep;          // HMX MUL_MAT_ID(_NX) data-movement bits (GGML_HEXAGON_MMID_PREP): 1 = act reuse, 2 = weight prefetch
+     uint8_t  n_hmx;              // 1 = use HMX, 0 = use HVX
+ 
+     uint8_t  n_hvx;              // Number of threads to spawn
